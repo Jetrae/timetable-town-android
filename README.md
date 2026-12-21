@@ -81,14 +81,14 @@ npm ci
 Get-ChildItem src\js\*.js | ForEach-Object { node --check $_.FullName }
 Select-String -Path src\js\*.js -Pattern '\bconsole\.'
 
-# 3. 同步前端代码至 Android 工程
+# 3. 单独同步前端代码至 Android 工程（下方 android:debug / android:release 均已内置自动同步）
 npm run cap:sync
 
-# 4. 构建 Debug APK 并覆盖安装到真机
+# 4. 构建 Debug APK（内置 cap sync）并覆盖安装到真机
 npm run android:debug
 npm run android:install
 
-# 5. 构建正式签名 Release APK（依赖本地 android/keystore.properties 与 .jks）
+# 5. 构建正式签名 Release APK（内置 cap sync，依赖本地 android/keystore.properties 与 .jks）
 npm run android:release
 
 # 6. 校验签名、归档至 dist/ 并无损覆盖安装至真机
