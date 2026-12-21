@@ -1,0 +1,805 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>课表小镇 · Timetable Town — 把一周课表变成会长大的像素小镇</title>
+  <meta name="description" content="课表小镇（Timetable Town）是一款温暖像素风纯前端校园应用：把每周课表变成会长大的像素小镇，支持小人随时间赶课、到课打卡升级、图书馆自习赚金币装扮、食堂转盘、三主题海报分享与无后端串门。">
+  <meta name="theme-color" content="#fdf6e3" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161d2e" media="(prefers-color-scheme: dark)">
+  <meta property="og:title" content="课表小镇 · Timetable Town">
+  <meta property="og:description" content="把你的课表变成一座会长大的像素小镇：课表即地图、打卡升级、自习装扮、分享串门。">
+  <meta property="og:type" content="website">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' shape-rendering='crispEdges'%3E%3Crect width='32' height='32' rx='6' fill='%238ecae6'/%3E%3Crect x='0' y='24' width='32' height='8' fill='%237bb661'/%3E%3Crect x='6' y='14' width='20' height='12' fill='%23fffdf7' stroke='%233d2c2e' stroke-width='2'/%3E%3Cpolygon points='16,4 4,15 28,15' fill='%23e76f51' stroke='%233d2c2e' stroke-width='2'/%3E%3Crect x='13' y='19' width='6' height='7' fill='%23f4a261'/%3E%3Crect x='9' y='18' width='3' height='3' fill='%238ecae6'/%3E%3Crect x='20' y='18' width='3' height='3' fill='%238ecae6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div class="safe-top-shield" aria-hidden="true"></div>
+  <div class="app-shell">
+    <!-- 顶部栏 -->
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" shape-rendering="crispEdges">
+            <rect x="3" y="11" width="18" height="10" fill="#fffdf7" stroke="#3d2c2e" stroke-width="2"/>
+            <polygon points="12,3 2,12 22,12" fill="#e76f51" stroke="#3d2c2e" stroke-width="2" stroke-linejoin="miter"/>
+            <rect x="10" y="15" width="4" height="6" fill="#f4a261"/>
+            <rect x="5" y="14" width="3" height="3" fill="#8ecae6"/>
+            <rect x="16" y="14" width="3" height="3" fill="#8ecae6"/>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1 class="brand-title">课表小镇</h1>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" id="btn-add-course" class="btn btn-primary btn-compact">+ 加课</button>
+        <div class="more-menu-wrap">
+          <button
+            type="button"
+            id="btn-more-menu"
+            class="btn btn-ghost btn-icon-text"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="more-menu"
+          >
+            更多 ▾
+          </button>
+          <div id="more-menu" class="dropdown-menu" role="menu" hidden>
+            <button type="button" id="menu-import" class="dropdown-item" role="menuitem">
+              📥 导入课表（文档/口令）
+            </button>
+            <button type="button" id="menu-share" class="dropdown-item" role="menuitem">
+              ✨ 分享海报与课表
+            </button>
+            <button type="button" id="menu-export-ics" class="dropdown-item" role="menuitem">
+              📅 导出日历 (.ics)
+            </button>
+            <button type="button" id="menu-reminders" class="dropdown-item" role="menuitem">
+              🔔 课前提醒（关）
+            </button>
+            <button type="button" id="menu-semester" class="dropdown-item" role="menuitem">
+              🗓️ 学期周次设置
+            </button>
+            <button type="button" id="menu-periods" class="dropdown-item" role="menuitem">
+              ⏰ 节次作息时间
+            </button>
+            <button type="button" id="menu-shop" class="dropdown-item" role="menuitem">
+              🛍️ 装饰商店
+            </button>
+            <button type="button" id="menu-badges" class="dropdown-item" role="menuitem">
+              🏅 勋章墙（0/15）
+            </button>
+            <button type="button" id="menu-summary" class="dropdown-item" role="menuitem">
+              📊 小镇小结
+            </button>
+            <button type="button" id="menu-clear-all" class="dropdown-item dropdown-item-danger" role="menuitem">
+              清空数据
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 视图标签栏（周视图 / 今日 / 小镇，带 Q 弹平滑滑块） -->
+    <nav id="view-tab-bar" class="tab-bar" role="tablist" aria-label="视图切换" data-active-index="0">
+      <span class="tab-slider" aria-hidden="true"></span>
+      <button
+        type="button"
+        id="tab-week"
+        class="tab-btn is-active"
+        role="tab"
+        aria-selected="true"
+        data-view="week"
+      >
+        周视图
+      </button>
+      <button
+        type="button"
+        id="tab-today"
+        class="tab-btn"
+        role="tab"
+        aria-selected="false"
+        data-view="today"
+      >
+        今日
+      </button>
+      <button
+        type="button"
+        id="tab-town"
+        class="tab-btn"
+        role="tab"
+        aria-selected="false"
+        data-view="town"
+      >
+        小镇
+      </button>
+    </nav>
+
+    <!-- 主内容区 -->
+    <main id="main-content" class="main-content" aria-live="polite"></main>
+  </div>
+
+  <!-- 建筑信息卡弹窗 -->
+  <div id="building-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="building-modal-title">
+      <div class="modal-header">
+        <div class="building-modal-heading">
+          <span id="building-color-dot" class="building-color-dot" aria-hidden="true"></span>
+          <h2 id="building-modal-title" class="modal-title">课程建筑</h2>
+        </div>
+        <button type="button" id="building-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="building-meta-row">
+          <span id="building-level-badge" class="building-level-badge">Lv1</span>
+          <span id="building-size-badge" class="building-size-badge"></span>
+          <span id="building-periods-badge" class="count-badge"></span>
+          <span id="building-credits-badge" class="count-badge" hidden></span>
+        </div>
+
+        <div class="building-growth-card">
+          <div class="building-growth-head">
+            <span id="building-growth-text" class="building-growth-text"></span>
+            <span id="building-attend-text" class="building-attend-text"></span>
+          </div>
+          <div class="growth-bar-track" aria-hidden="true">
+            <div id="building-growth-fill" class="growth-bar-fill"></div>
+          </div>
+          <div id="building-weed-note" class="building-weed-note" hidden></div>
+        </div>
+
+        <div class="building-info-block">
+          <div class="building-info-label">上课地点</div>
+          <div id="building-location" class="building-info-value"></div>
+        </div>
+        <div id="building-teacher-block" class="building-info-block" hidden>
+          <div class="building-info-label">授课老师</div>
+          <div id="building-teacher" class="building-info-value"></div>
+        </div>
+        <div class="building-info-block">
+          <div class="building-info-label">排课周次与时间</div>
+          <div id="building-schedule-list" class="building-schedule-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="building-btn-close" class="btn btn-primary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 课程新增 / 编辑弹窗（支持多时段、周数单双周、学分、自定义时间、老师与备注） -->
+  <div id="course-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-lg" role="dialog" aria-modal="true" aria-labelledby="course-modal-title">
+      <div class="modal-header">
+        <h2 id="course-modal-title" class="modal-title">添加课程</h2>
+        <button type="button" id="course-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <form id="course-form" class="course-form" novalidate>
+        <div class="modal-body">
+          <div class="course-base-card">
+            <div class="form-field">
+              <label for="field-name" class="form-label">课程名称 <span class="required">*</span></label>
+              <input
+                type="text"
+                id="field-name"
+                name="name"
+                class="form-input"
+                maxlength="40"
+                placeholder="例如：高等数学"
+                autocomplete="off"
+                required
+              >
+            </div>
+
+            <div class="form-row form-row-color-credits">
+              <div class="form-field">
+                <span class="form-label">颜色</span>
+                <div class="color-picker-wrap">
+                  <div id="field-color-list" class="color-picker" role="radiogroup" aria-label="课程颜色"></div>
+                  <label class="custom-color-label" title="自定义颜色">
+                    <input type="color" id="field-custom-color" class="custom-color-input" value="#e76f51" aria-label="自定义颜色">
+                    <span class="custom-color-badge">自选</span>
+                  </label>
+                </div>
+              </div>
+              <div class="form-field form-field-credits">
+                <label for="field-credits" class="form-label">学分</label>
+                <input
+                  type="text"
+                  id="field-credits"
+                  name="credits"
+                  class="form-input"
+                  maxlength="8"
+                  inputmode="decimal"
+                  placeholder="选填，如 3.5"
+                  autocomplete="off"
+                >
+              </div>
+            </div>
+          </div>
+
+          <div class="slots-section">
+            <div id="course-slots-list" class="course-slots-list"></div>
+            <button type="button" id="btn-add-slot" class="btn btn-secondary btn-add-slot">+ 添加上课时段</button>
+          </div>
+
+          <div id="form-error" class="form-alert form-alert-error" role="alert" hidden></div>
+          <div id="form-conflict" class="form-alert form-alert-warn" role="alert" hidden></div>
+        </div>
+
+        <div class="modal-footer modal-footer-between">
+          <button type="button" id="btn-delete-course" class="btn btn-danger-outline" hidden>删除</button>
+          <div class="modal-footer-right">
+            <button type="button" id="btn-cancel-course" class="btn btn-secondary">取消</button>
+            <button type="submit" id="btn-save-course" class="btn btn-primary">保存</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 勋章墙弹窗（15 枚 4 阶可升级勋章） -->
+  <div id="badge-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-lg" role="dialog" aria-modal="true" aria-labelledby="badge-modal-title">
+      <div class="modal-header">
+        <div class="building-modal-heading">
+          <h2 id="badge-modal-title" class="modal-title">🏅 小镇勋章墙</h2>
+          <span id="badge-summary-pill" class="count-badge">0 / 15</span>
+          <span id="badge-stars-pill" class="badge-stars-pill">★ 0 / 60</span>
+        </div>
+        <button type="button" id="badge-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="badge-intro">共 15 枚校园成长勋章，每枚均可随坚持打卡、自习与跑步从铜牌 Lv1 升级至璀璨 MAX。</p>
+        <div id="badge-filter-bar" class="badge-filter-bar" role="tablist" aria-label="勋章筛选">
+          <button type="button" class="badge-filter-btn is-active" data-badge-filter="all">全部 (15)</button>
+          <button type="button" class="badge-filter-btn" data-badge-filter="unlocked">已解锁</button>
+          <button type="button" class="badge-filter-btn" data-badge-filter="locked">未解锁</button>
+        </div>
+        <div id="badge-grid" class="badge-grid"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="badge-btn-close" class="btn btn-primary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 图书馆自习室（正数计时，专注中可随时休息）弹窗 -->
+  <div id="library-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="library-modal-title">
+      <div class="modal-header">
+        <div class="building-modal-heading">
+          <h2 id="library-modal-title" class="modal-title">📚 图书馆自习室</h2>
+          <span id="library-coins-pill" class="coin-pill">💰 0 金币</span>
+        </div>
+        <button type="button" id="library-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="library-stats-text" class="campus-subtext"></p>
+
+        <div id="library-idle-pane" class="study-pane">
+          <div class="study-rule-card">
+            <div class="study-rule-title">正计时自由专注</div>
+            <p class="campus-subtext">点击开始后将正向记录你的专注时长，每专注满 5 分钟得 1 枚金币（金币上限 99999）。进入专注后可随时暂停休息，再继续累计专注。</p>
+          </div>
+          <button type="button" id="btn-start-focus" class="btn btn-primary btn-full">📚 开始专注</button>
+        </div>
+
+        <div id="library-active-pane" class="study-pane study-active-box" hidden>
+          <div id="study-mode-label" class="study-mode-label">专注进行中…</div>
+          <div id="study-countdown" class="study-countdown">00:00</div>
+          <div id="study-sub-metrics" class="study-sub-metrics">休息时长 00:00 · 预计可得 0 金币</div>
+          <p class="campus-subtext">专注期间小人会在图书馆陪伴你，刷新页面计时也会继续。</p>
+          <div class="study-active-actions">
+            <button type="button" id="btn-toggle-break" class="btn btn-secondary">☕ 休息一下</button>
+            <button type="button" id="btn-finish-study" class="btn btn-primary">✓ 结束并结算</button>
+          </div>
+          <button type="button" id="btn-cancel-study" class="btn btn-ghost btn-tiny">放弃本次（不计入记录）</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="library-btn-close" class="btn btn-secondary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 操场校园跑记录弹窗 -->
+  <div id="playground-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="playground-modal-title">
+      <div class="modal-header">
+        <h2 id="playground-modal-title" class="modal-title">🏃 操场 · 校园跑记录</h2>
+        <button type="button" id="playground-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="run-semester-range" class="campus-subtext"></p>
+
+        <div class="run-stats-grid">
+          <div class="summary-stat-box run-stat-box">
+            <span class="summary-stat-num" id="run-semester-count">0</span>
+            <span class="summary-stat-label">本学期校园跑次数</span>
+          </div>
+          <div class="summary-stat-box run-stat-box">
+            <span class="summary-stat-num" id="run-semester-km">0.00</span>
+            <span class="summary-stat-label">本学期累计公里 (km)</span>
+          </div>
+        </div>
+
+        <form id="run-form" class="run-form" novalidate>
+          <div class="form-field">
+            <label for="run-km-input" class="form-label">添加今日校园跑公里数</label>
+            <div class="run-quick-chips" aria-label="常用公里数快捷填入">
+              <button type="button" class="run-chip-btn" data-km="1.5">1.5 km</button>
+              <button type="button" class="run-chip-btn" data-km="2.0">2.0 km</button>
+              <button type="button" class="run-chip-btn" data-km="3.0">3.0 km</button>
+              <button type="button" class="run-chip-btn" data-km="5.0">5.0 km</button>
+            </div>
+            <div class="run-input-row">
+              <input
+                type="number"
+                id="run-km-input"
+                class="form-input"
+                step="0.01"
+                min="0.05"
+                max="200"
+                inputmode="decimal"
+                placeholder="输入公里数，如 2.5"
+                required
+              >
+              <button type="submit" id="btn-add-run" class="btn btn-primary">+ 记录本次</button>
+            </div>
+          </div>
+          <div id="run-form-error" class="form-alert form-alert-error" role="alert" hidden></div>
+        </form>
+
+        <div class="run-history-wrap">
+          <div class="form-label-sm">本学期最近跑步记录</div>
+          <div id="run-history-list" class="run-history-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="playground-btn-close" class="btn btn-secondary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 装饰商店弹窗 -->
+  <div id="shop-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-lg" role="dialog" aria-modal="true" aria-labelledby="shop-modal-title">
+      <div class="modal-header">
+        <div class="building-modal-heading">
+          <h2 id="shop-modal-title" class="modal-title">🛍️ 小镇装饰商店</h2>
+          <span id="shop-coins-pill" class="coin-pill">💰 0 金币</span>
+        </div>
+        <button type="button" id="shop-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="campus-subtext">在图书馆专注自习赚取金币；已放置在草地上的装饰可点击移动或全额退还金币回收。</p>
+        <div id="shop-grid" class="shop-grid"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="shop-btn-close" class="btn btn-primary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 已放置装饰操作弹窗 -->
+  <div id="deco-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="deco-modal-title">
+      <div class="modal-header">
+        <h2 id="deco-modal-title" class="modal-title">小镇装饰</h2>
+        <button type="button" id="deco-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="deco-detail-head">
+          <span id="deco-detail-icon" class="deco-detail-icon" aria-hidden="true"></span>
+          <div>
+            <div id="deco-detail-name" class="deco-detail-name"></div>
+            <div id="deco-detail-price" class="campus-subtext"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer modal-footer-between">
+        <button type="button" id="btn-recycle-deco" class="btn btn-danger-outline">回收</button>
+        <div class="modal-footer-right">
+          <button type="button" id="btn-move-deco" class="btn btn-primary">移动位置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 食堂「今天吃什么」转盘弹窗 -->
+  <div id="canteen-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="canteen-modal-title">
+      <div class="modal-header">
+        <h2 id="canteen-modal-title" class="modal-title">🍜 食堂 · 今天吃什么</h2>
+        <button type="button" id="canteen-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="wheel-stage">
+          <canvas id="canteen-wheel-canvas" class="wheel-canvas" width="240" height="240" aria-label="今天吃什么转盘"></canvas>
+          <div id="canteen-result" class="canteen-result">转动转盘，解决今日选择困难症！</div>
+          <button type="button" id="btn-spin-wheel" class="btn btn-primary">开始转盘 🎲</button>
+        </div>
+
+        <div class="canteen-editor">
+          <div class="canteen-editor-head">
+            <span class="form-label">自定义菜单（本地保存）</span>
+            <button type="button" id="btn-reset-canteen" class="btn btn-ghost btn-tiny">恢复默认</button>
+          </div>
+          <div class="canteen-add-row">
+            <input type="text" id="canteen-new-input" class="form-input" maxlength="20" placeholder="输入想吃的菜品，例如：牛肉面">
+            <button type="button" id="btn-add-canteen" class="btn btn-secondary">添加</button>
+          </div>
+          <div id="canteen-chip-list" class="canteen-chip-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="canteen-btn-close" class="btn btn-secondary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 多周期小镇小结弹窗（昨日 / 本周 / 本月 / 本学期） -->
+  <div id="summary-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="summary-modal-title">
+      <div class="modal-header">
+        <h2 id="summary-modal-title" class="modal-title">📊 小镇小结</h2>
+        <button type="button" id="summary-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="summary-period-tabs" class="seg-tabs seg-tabs-4" role="tablist" aria-label="统计周期" data-active-index="0">
+          <span class="seg-slider" aria-hidden="true"></span>
+          <button type="button" class="seg-tab-btn is-active" data-summary-period="yesterday" role="tab" aria-selected="true">昨日</button>
+          <button type="button" class="seg-tab-btn" data-summary-period="week" role="tab" aria-selected="false">本周</button>
+          <button type="button" class="seg-tab-btn" data-summary-period="month" role="tab" aria-selected="false">本月</button>
+          <button type="button" class="seg-tab-btn" data-summary-period="semester" role="tab" aria-selected="false">本学期</button>
+        </div>
+
+        <p id="summary-date-note" class="campus-subtext"></p>
+        <div class="summary-stats-grid">
+          <div class="summary-stat-box">
+            <span class="summary-stat-num" id="summary-attend-num">0</span>
+            <span class="summary-stat-label">共到课数</span>
+          </div>
+          <div class="summary-stat-box">
+            <span class="summary-stat-num" id="summary-study-num">0</span>
+            <span class="summary-stat-label">自习分钟</span>
+          </div>
+          <div class="summary-stat-box">
+            <span class="summary-stat-num" id="summary-coins-num">0</span>
+            <span class="summary-stat-label">获得金币</span>
+          </div>
+        </div>
+        <div id="summary-coin-cap-note" class="form-alert form-alert-warn" hidden>
+          💰 当前金币已达上限（99999），继续自习仍会记录时长，金币不再增加。
+        </div>
+        <p id="summary-encourage" class="summary-encourage"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="summary-btn-close" class="btn btn-primary">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 分享海报、课表口令与导出日历弹窗 -->
+  <div id="share-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-lg" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+      <div class="modal-header">
+        <h2 id="share-modal-title" class="modal-title">✨ 分享海报与课表</h2>
+        <button type="button" id="share-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <!-- 首次分享昵称设置步骤 -->
+        <div id="share-nickname-step" class="share-nickname-step" hidden>
+          <p class="campus-subtext">分享前先给你的小镇起一个昵称吧（最多 8 个字，将展示在海报标题中）。</p>
+          <div class="share-nick-row">
+            <input
+              type="text"
+              id="share-nick-input"
+              class="form-input"
+              maxlength="8"
+              placeholder="例如：小明、计科小陈"
+              autocomplete="off"
+            >
+            <button type="button" id="btn-save-nick" class="btn btn-primary">确认并生成</button>
+          </div>
+          <div id="share-nick-error" class="form-alert form-alert-error" role="alert" hidden></div>
+        </div>
+
+        <!-- 分享主界面：周小镇海报 + 分享课表口令 + 导出日历 -->
+        <div id="share-main-step" class="share-main-step" hidden>
+          <div class="share-nick-bar">
+            <span id="share-current-nick" class="share-current-nick"></span>
+            <button type="button" id="btn-edit-nick" class="btn btn-ghost btn-tiny">修改昵称</button>
+          </div>
+
+          <!-- 海报区 -->
+          <div class="share-section">
+            <div class="share-section-head">
+              <span class="form-label">我的一周小镇海报（1080×1440）</span>
+              <div class="theme-switcher" role="radiogroup" aria-label="海报配色主题">
+                <button type="button" class="theme-btn is-selected" data-theme="day">☀️ 日间</button>
+                <button type="button" class="theme-btn" data-theme="dusk">🌇 黄昏</button>
+                <button type="button" class="theme-btn" data-theme="night">🌙 夜景</button>
+              </div>
+            </div>
+            <div class="poster-preview-wrap">
+              <canvas id="poster-canvas" class="poster-canvas" width="1080" height="1440" aria-label="我的一周小镇海报预览"></canvas>
+            </div>
+            <div class="poster-actions">
+              <button type="button" id="btn-download-poster" class="btn btn-primary">💾 保存到相册</button>
+              <button type="button" id="btn-share-poster" class="btn btn-secondary">📤 分享海报</button>
+            </div>
+          </div>
+
+          <!-- 分享自己的课表口令 & 导出日历 -->
+          <div class="share-section">
+            <div class="share-section-head">
+              <span class="form-label">分享我的课表 / 导出系统日历</span>
+              <label class="privacy-check">
+                <input type="checkbox" id="share-hide-loc">
+                <span>隐藏教室地点</span>
+              </label>
+            </div>
+            <div class="poster-actions poster-actions-share">
+              <button type="button" id="btn-copy-passcode" class="btn btn-secondary">🔑 复制课表口令</button>
+              <button type="button" id="btn-share-passcode" class="btn btn-secondary">📤 分享口令</button>
+              <button type="button" id="btn-share-export-ics" class="btn btn-secondary">📅 导出日历 (.ics)</button>
+            </div>
+            <p class="campus-subtext">同学复制口令在「导入课表 → 分享口令」粘贴即可同步整份课表；导出 .ics 可直接导入手机日历并带课前 15 分钟提醒。</p>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="share-btn-close" class="btn btn-secondary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 课表导入弹窗（支持 Word / Excel / PDF / CSV、分享口令与文本识别） -->
+  <div id="import-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-lg" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+      <div class="modal-header">
+        <h2 id="import-modal-title" class="modal-title">📥 导入课表</h2>
+        <button type="button" id="import-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div id="import-tabs" class="import-tabs seg-tabs seg-tabs-3" role="tablist" aria-label="导入方式" data-active-index="0">
+          <span class="seg-slider" aria-hidden="true"></span>
+          <button type="button" class="import-tab-btn seg-tab-btn is-active" data-import-tab="file" role="tab" aria-selected="true">📄 文件导入</button>
+          <button type="button" class="import-tab-btn seg-tab-btn" data-import-tab="passcode" role="tab" aria-selected="false">🔑 分享口令</button>
+          <button type="button" class="import-tab-btn seg-tab-btn" data-import-tab="text" role="tab" aria-selected="false">📝 文本识别</button>
+        </div>
+
+        <!-- Tab 1: 文件导入 -->
+        <div id="import-pane-file" class="import-pane">
+          <label for="import-file-input" id="import-dropzone" class="import-dropzone">
+            <span class="import-dropzone-icon" aria-hidden="true">📂</span>
+            <span class="import-dropzone-title">点击选择或拖拽课表文件到这里</span>
+            <span class="import-dropzone-sub">支持 Word (.docx) · Excel (.xlsx / .xls / .csv) · PDF (.pdf) · 文本 (.txt)</span>
+            <input
+              type="file"
+              id="import-file-input"
+              class="sr-only-input"
+              accept=".docx,.xlsx,.xls,.csv,.tsv,.pdf,.txt"
+            >
+          </label>
+          <div class="import-file-tools">
+            <span class="campus-subtext">全程纯浏览器离线解析，课表数据不会上传到任何服务器。</span>
+            <button type="button" id="btn-download-template" class="btn btn-ghost btn-tiny">⬇️ 下载导入模板 (.csv)</button>
+          </div>
+        </div>
+
+        <!-- Tab 2: 分享口令导入 -->
+        <div id="import-pane-passcode" class="import-pane" hidden>
+          <label for="import-passcode-input" class="form-label">粘贴同学发来的课表分享口令</label>
+          <textarea
+            id="import-passcode-input"
+            class="form-textarea"
+            rows="4"
+            placeholder="例如：#TT1:eyJ2IjoyLCJuIjoi...#（可整段粘贴微信/QQ消息，会自动提取口令）"
+          ></textarea>
+          <button type="button" id="btn-parse-passcode" class="btn btn-primary">解析口令预览</button>
+        </div>
+
+        <!-- Tab 3: 文本智能识别 -->
+        <div id="import-pane-text" class="import-pane" hidden>
+          <label for="import-text-input" class="form-label">粘贴课表文字（每行一门课）</label>
+          <textarea
+            id="import-text-input"
+            class="form-textarea"
+            rows="5"
+            placeholder="示例（每行一条）：&#10;高等数学 周一 1-2节 1-18周 @教三201 陈老师 5学分&#10;大学物理 周二 7-8节 1-18周(双) @教二108 王建国 3.5学分"
+          ></textarea>
+          <button type="button" id="btn-parse-text" class="btn btn-primary">识别文本预览</button>
+        </div>
+
+        <div id="import-status-alert" class="form-alert" role="alert" hidden></div>
+
+        <!-- 解析预览与确认区 -->
+        <div id="import-preview-section" class="import-preview-section" hidden>
+          <!-- 询问导入课表对应的年级/学期，实现跨学期独立存档与无缝衔接 -->
+          <div id="import-term-card" class="import-term-card">
+            <div class="import-term-head">
+              <span class="form-label">🎓 这份课表对应哪个学期？</span>
+              <span id="import-term-hint-pill" class="term-hint-pill" hidden></span>
+            </div>
+            <div id="import-term-grid" class="import-term-grid" role="radiogroup" aria-label="选择课表对应年级学期"></div>
+            <div class="import-term-more-row">
+              <button type="button" id="btn-import-term-more" class="btn btn-ghost btn-tiny">大五 / 研究生 ▾</button>
+              <span id="import-term-selected-badge" class="import-term-selected-badge" hidden></span>
+            </div>
+
+            <div id="import-term-relation-box" class="import-term-relation-box" hidden>
+              <div id="import-term-relation-text" class="import-term-relation-text"></div>
+
+              <div id="import-existing-label-row" class="import-term-subrow" hidden>
+                <span class="import-term-sublabel">原有课表保留为：</span>
+                <button type="button" id="btn-import-existing-term" class="btn btn-secondary btn-tiny">大二上 ▾</button>
+              </div>
+
+              <div id="import-new-start-row" class="import-term-subrow" hidden>
+                <span class="import-term-sublabel">该学期开学周一：</span>
+                <button type="button" id="btn-import-new-start" class="btn btn-secondary btn-tiny">2027-03-01 📅</button>
+              </div>
+
+              <div id="import-activate-row" class="import-activate-row" hidden>
+                <span class="import-term-sublabel">导入后：</span>
+                <label class="import-radio-label import-radio-compact">
+                  <input type="radio" name="importActivate" value="keep" checked>
+                  <span id="import-activate-keep-label">继续用当前学期</span>
+                </label>
+                <label class="import-radio-label import-radio-compact">
+                  <input type="radio" name="importActivate" value="switch">
+                  <span id="import-activate-switch-label">立即切换预览</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="import-preview-head">
+            <span id="import-preview-title" class="form-label">已识别课程</span>
+            <label class="import-select-all">
+              <input type="checkbox" id="import-check-all" checked>
+              <span>全选</span>
+            </label>
+          </div>
+          <div id="import-preview-list" class="import-preview-list"></div>
+
+          <div id="import-mode-bar" class="import-mode-bar">
+            <span class="form-label-sm">导入方式：</span>
+            <label class="import-radio-label">
+              <input type="radio" name="importMode" value="append" checked>
+              <span id="import-mode-append-label">追加到该学期课表</span>
+            </label>
+            <label class="import-radio-label">
+              <input type="radio" name="importMode" value="replace">
+              <span id="import-mode-replace-label">覆盖替换该学期课表</span>
+            </label>
+          </div>
+
+          <label id="import-sync-sem-wrap" class="privacy-check import-sync-check" hidden>
+            <input type="checkbox" id="import-sync-semester" checked>
+            <span id="import-sync-sem-label">同时同步开学日期与总周数</span>
+          </label>
+          <label id="import-sync-periods-wrap" class="privacy-check import-sync-check" hidden>
+            <input type="checkbox" id="import-sync-periods" checked>
+            <span id="import-sync-periods-label">同时同步节次作息时间</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer modal-footer-between">
+        <button type="button" id="import-btn-close" class="btn btn-secondary">关闭</button>
+        <button type="button" id="btn-confirm-import" class="btn btn-primary" disabled>确认导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 学期周次设置弹窗 -->
+  <div id="semester-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="semester-modal-title">
+      <div class="modal-header">
+        <h2 id="semester-modal-title" class="modal-title">🗓️ 学期周次设置</h2>
+        <button type="button" id="semester-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <form id="semester-form" class="course-form" novalidate>
+        <div class="modal-body">
+          <div class="form-field">
+            <span class="form-label">当前学期对应年级</span>
+            <input type="hidden" id="semester-grade-input" value="">
+            <button type="button" id="btn-semester-grade-picker" class="picker-trigger-btn" aria-label="选择当前学期对应年级">
+              <span id="semester-grade-display" class="picker-trigger-text">当前学期（未选年级）</span>
+              <span class="picker-trigger-arrow" aria-hidden="true">▾</span>
+            </button>
+            <span class="campus-subtext">设置年级标签后，导入下学期课表时会自动独立存档并按日期无缝衔接。</span>
+          </div>
+          <div class="form-field">
+            <span class="form-label">开学第一周（周一）</span>
+            <input type="hidden" id="semester-start-input" value="">
+            <button type="button" id="btn-semester-start-picker" class="picker-trigger-btn" aria-label="选择开学第一周日期">
+              <span id="semester-start-display" class="picker-trigger-text">2026-08-31</span>
+              <span class="picker-trigger-arrow" aria-hidden="true">📅</span>
+            </button>
+            <span class="campus-subtext">若选择了非周一日期，保存时会自动对齐到所在周的周一。</span>
+          </div>
+          <div class="form-field">
+            <span class="form-label">本学期总周数</span>
+            <input type="hidden" id="semester-weeks-select" value="20">
+            <button type="button" id="btn-semester-weeks-picker" class="picker-trigger-btn" aria-label="选择本学期总周数">
+              <span id="semester-weeks-display" class="picker-trigger-text">共 20 周</span>
+              <span class="picker-trigger-arrow" aria-hidden="true">▾</span>
+            </button>
+          </div>
+          <div id="semester-preview-pill" class="semester-preview-pill"></div>
+          <div id="semester-terms-section" class="semester-terms-section" hidden>
+            <div class="form-label-sm">已存档的学期课表（点击切换或管理）</div>
+            <div id="semester-terms-list" class="semester-terms-list"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="semester-btn-cancel" class="btn btn-secondary">取消</button>
+          <button type="submit" id="semester-btn-save" class="btn btn-primary">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 节次作息时间设置弹窗 -->
+  <div id="periods-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="periods-modal-title">
+      <div class="modal-header">
+        <h2 id="periods-modal-title" class="modal-title">⏰ 节次作息时间</h2>
+        <button type="button" id="periods-modal-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <form id="periods-form" class="course-form" novalidate>
+        <div class="modal-body">
+          <p class="campus-subtext">修改后周视图左侧时间、小人赶课与课前提醒将同步更新；导入含作息时间的 PDF 或表格也会自动同步。</p>
+          <div id="periods-editor-list" class="periods-editor-list"></div>
+          <div id="periods-form-error" class="form-alert form-alert-error" role="alert" hidden></div>
+        </div>
+        <div class="modal-footer modal-footer-between">
+          <button type="button" id="periods-btn-reset" class="btn btn-ghost btn-tiny">恢复默认</button>
+          <div class="modal-footer-right">
+            <button type="button" id="periods-btn-cancel" class="btn btn-secondary">取消</button>
+            <button type="submit" id="periods-btn-save" class="btn btn-primary">保存作息</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 通用确认弹窗 -->
+  <div id="confirm-modal" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-dialog-sm" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="modal-header">
+        <h2 id="confirm-title" class="modal-title">请确认</h2>
+        <button type="button" id="confirm-close" class="btn-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message" class="confirm-message"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="confirm-cancel" class="btn btn-secondary">取消</button>
+        <button type="button" id="confirm-ok" class="btn btn-danger">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 提示条 -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="js/native.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/pickers.js"></script>
+  <script src="js/timetable.js"></script>
+  <script src="js/walker.js"></script>
+  <script src="js/growth.js"></script>
+  <script src="js/campus.js"></script>
+  <script src="js/town.js"></script>
+  <script src="js/share.js"></script>
+  <script src="js/io.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

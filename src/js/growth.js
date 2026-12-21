@@ -1,0 +1,1007 @@
+(function (TT) {
+  'use strict';
+
+  var POINTS_NORMAL = 10;
+  var POINTS_MAKEUP = 5;
+
+  var LEVELS = [
+    { level: 1, minPoints: 0, label: 'Lv1', reward: '基础建筑' },
+    { level: 2, minPoints: 30, label: 'Lv2', reward: '加高一层 + 暖烟囱' },
+    { level: 3, minPoints: 80, label: 'Lv3', reward: '门前小花园' },
+    { level: 4, minPoints: 150, label: 'Lv4', reward: '楼顶荣誉小旗' }
+  ];
+
+  function toValidDate(now) {
+    if (now && typeof now.getTime === 'function' && !isNaN(now.getTime())) {
+      return now;
+    }
+    return new Date();
+  }
+
+  function pad2(n) {
+    return n < 10 ? '0' + n : String(n);
+  }
+
+  function formatDateKey(date) {
+    var d = toValidDate(date);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+
+  function parseDateKey(key) {
+    var parts = String(key || '').split('-');
+    if (parts.length !== 3) return null;
+    var y = parseInt(parts[0], 10);
+    var m = parseInt(parts[1], 10);
+    var d = parseInt(parts[2], 10);
+    if (isNaN(y) || isNaN(m) || isNaN(d)) return null;
+    return new Date(y, m - 1, d, 0, 0, 0, 0);
+  }
+
+  function addDays(date, delta) {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate() + delta, 0, 0, 0, 0);
+  }
+
+  function getDayIndex(date) {
+    var d = date.getDay();
+    return d === 0 ? 7 : d;
+  }
+
+  function getWeekMonday(date) {
+    var d = toValidDate(date);
+    var dayIdx = getDayIndex(d);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate() - (dayIdx - 1), 0, 0, 0, 0);
+  }
+
+  function parseTimeToMinutes(hhmm) {
+    if (typeof hhmm !== 'string') return null;
+    var parts = hhmm.split(':');
+    if (parts.length !== 2) return null;
+    var h = parseInt(parts[0], 10);
+    var m = parseInt(parts[1], 10);
+    if (isNaN(h) || isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+    return h * 60 + m;
+  }
+
+  function getCourseRange(course, periods) {
+    if (!course) return null;
+    if (course.customStart && course.customEnd) {
+      var cs = parseTimeToMinutes(course.customStart);
+      var ce = parseTimeToMinutes(course.customEnd);
+      if (cs !== null && ce !== null && ce > cs) {
+        return { startMin: cs, endMin: ce };
+      }
+    }
+    if (!Array.isArray(periods) || periods.length === 0) return null;
+    var startP = periods[course.startPeriod - 1];
+    var endP = periods[course.endPeriod - 1];
+    if (!startP || !endP) return null;
+    var startMin = parseTimeToMinutes(startP.start);
+    var endMin = parseTimeToMinutes(endP.end);
+    if (startMin === null || endMin === null || endMin <= startMin) return null;
+    return { startMin: startMin, endMin: endMin };
+  }
+
+  function isCourseActiveOnDate(course, date, state) {
+    if (!TT.store) return true;
+    var sem = state && state.semester ? state.semester : null;
+    var info = typeof TT.store.getSemesterWeekMeta === 'function'
+      ? TT.store.getSemesterWeekMeta(date, sem)
+      : TT.store.getSemesterWeek(date, sem);
+    if (!info.inRange) return false;
+    return TT.store.isCourseActiveInWeek(course, info.rawWeek);
+  }
+
+  // 计算等级与进度信息
+  function getLevelInfo(points) {
+    var pts = Math.max(0, points || 0);
+    var cur = LEVELS[0];
+    var next = LEVELS[1];
+
+    for (var i = 0; i < LEVELS.length; i++) {
+      if (pts >= LEVELS[i].minPoints) {
+        cur = LEVELS[i];
+        next = LEVELS[i + 1] || null;
+      }
+    }
+
+    if (!next) {
+      return {
+        level: cur.level,
+        label: cur.label,
+        points: pts,
+        minPoints: cur.minPoints,
+        nextPoints: null,
+        progressPct: 100,
+        isMax: true
+      };
+    }
+
+    var span = next.minPoints - cur.minPoints;
+    var pct = Math.min(100, Math.max(0, Math.round(((pts - cur.minPoints) / span) * 100)));
+    return {
+      level: cur.level,
+      label: cur.label,
+      points: pts,
+      minPoints: cur.minPoints,
+      nextPoints: next.minPoints,
+      progressPct: pct,
+      isMax: false
+    };
+  }
+
+  // 构建 courseId -> course 映射（无原型链防保留字碰撞）
+  function buildCourseMap(courses) {
+    var map = Object.create(null);
+    var list = Array.isArray(courses) ? courses : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id) {
+        map[list[i].id] = list[i];
+      }
+    }
+    return map;
+  }
+
+  // 判断某场排课是否在课程创建或排课调整生效之前就已结束（避免中途加课或修改上课星期/时间被误判为历史缺勤/生杂草）
+  function isSlotBeforeCourseCreation(course, slotDate, periods, nowDate) {
+    if (!course) return false;
+    var createdAt = course.createdAt > 0 ? course.createdAt : 0;
+    var schedUpdatedAt = course.scheduleUpdatedAt > 0 ? course.scheduleUpdatedAt : 0;
+    if (!createdAt && !schedUpdatedAt) return false;
+    var rng = getCourseRange(course, periods);
+    var endMin = rng ? rng.endMin : 23 * 60 + 59;
+    var slotEndMs = new Date(
+      slotDate.getFullYear(),
+      slotDate.getMonth(),
+      slotDate.getDate(),
+      Math.floor(endMin / 60),
+      endMin % 60,
+      0,
+      0
+    ).getTime();
+    if (schedUpdatedAt > 0 && slotEndMs <= schedUpdatedAt) return true;
+    var refNowMs = nowDate ? nowDate.getTime() : Date.now();
+    if (createdAt > 0 && createdAt <= refNowMs && slotEndMs <= createdAt) return true;
+    return false;
+  }
+
+  // 判断某天某门课是否已打卡（同一天按 id 与同名去重）
+  function getCheckinStateForCourse(state, dateKey, course) {
+    if (!state || !course) return { checked: false, isMakeup: false };
+    var checkins = state.checkins || {};
+    var makeups = state.makeupCheckins || {};
+    var dayList = checkins[dateKey] || [];
+    if (dayList.length === 0) return { checked: false, isMakeup: false };
+
+    var makeupDayList = makeups[dateKey] || [];
+    var courseMap = buildCourseMap(state.courses);
+    var targetName = course.name ? course.name.trim() : '';
+
+    for (var i = 0; i < dayList.length; i++) {
+      var id = dayList[i];
+      if (id === course.id) {
+        return { checked: true, isMakeup: makeupDayList.indexOf(id) !== -1 };
+      }
+      var other = courseMap[id];
+      if (other && other.name && other.name.trim() === targetName) {
+        return { checked: true, isMakeup: makeupDayList.indexOf(id) !== -1 };
+      }
+    }
+    return { checked: false, isMakeup: false };
+  }
+
+  // 判断某天指定课程名是否有打卡记录
+  function hasCourseNameCheckinOnDate(state, courseMap, dateKey, courseName) {
+    var dayList = (state.checkins && state.checkins[dateKey]) || [];
+    for (var i = 0; i < dayList.length; i++) {
+      var c = courseMap[dayList[i]];
+      if (c && c.name && c.name.trim() === courseName) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 检查当前时刻是否处于「可打卡窗口」（上课时段或课前 10 分钟内）
+  function getActiveCheckinTarget(now, state) {
+    if (!state || !TT.walker) return null;
+    var date = toValidDate(now);
+    var status = TT.walker.getStatus(date, state);
+    var eligible =
+      (status.type === 'in_class' && status.course) ||
+      (status.type === 'before_class' && status.course && status.minutesToNext <= 10);
+
+    if (!eligible) return null;
+
+    var dateKey = formatDateKey(date);
+    var checkInfo = getCheckinStateForCourse(state, dateKey, status.course);
+    return {
+      course: status.course,
+      dateKey: dateKey,
+      checked: checkInfo.checked,
+      isMakeup: checkInfo.isMakeup,
+      statusType: status.type
+    };
+  }
+
+  // 计算今日视图单条课程的打卡/补卡状态
+  function getCourseTodayCheckinStatus(course, now, state) {
+    var date = toValidDate(now);
+    var dateKey = formatDateKey(date);
+    var checkInfo = getCheckinStateForCourse(state, dateKey, course);
+    if (checkInfo.checked) {
+      return { state: 'checked', isMakeup: checkInfo.isMakeup, dateKey: dateKey };
+    }
+
+    var periods = (state && state.periods) || [];
+    var range = getCourseRange(course, periods);
+    if (!range) {
+      return { state: 'upcoming', isMakeup: false, dateKey: dateKey };
+    }
+
+    var nowMin = date.getHours() * 60 + date.getMinutes();
+    if (nowMin >= range.startMin - 10 && nowMin < range.endMin) {
+      return { state: 'can_checkin', isMakeup: false, dateKey: dateKey };
+    }
+    if (nowMin >= range.endMin) {
+      return { state: 'can_makeup', isMakeup: false, dateKey: dateKey };
+    }
+    return { state: 'upcoming', isMakeup: false, dateKey: dateKey };
+  }
+
+  // 获取全部有效打卡记录中最早的日期（过滤已删孤儿课程 ID，避免新用户首次打卡前生出杂草）
+  function getEarliestCheckinDate(state, courseMap) {
+    var checkins = (state && state.checkins) || {};
+    var keys = Object.keys(checkins).sort();
+    for (var i = 0; i < keys.length; i++) {
+      var list = checkins[keys[i]];
+      if (!Array.isArray(list) || list.length === 0) continue;
+      var hasValid = false;
+      for (var j = 0; j < list.length; j++) {
+        if (!courseMap || courseMap[list[j]]) {
+          hasValid = true;
+          break;
+        }
+      }
+      if (hasValid) {
+        var parsed = parseDateKey(keys[i]);
+        if (parsed) return parsed;
+      }
+    }
+    return null;
+  }
+
+  // 计算单栋课程建筑的成长值、等级、累计到课数与杂草状态
+  function getBuildingGrowth(courseName, state, now) {
+    var nameKey = String(courseName || '').trim();
+    var date = toValidDate(now);
+    var courses = (state && state.courses) || [];
+    var periods = (state && state.periods) || [];
+    var checkins = (state && state.checkins) || {};
+    var makeups = (state && state.makeupCheckins) || {};
+    var courseMap = buildCourseMap(courses);
+
+    // 1. 累计成长值与到课次数（按课程名聚合，每天最多记一次）
+    var points = 0;
+    var attendCount = 0;
+    var makeupCount = 0;
+    var dateKeys = Object.keys(checkins).sort();
+
+    for (var i = 0; i < dateKeys.length; i++) {
+      var dk = dateKeys[i];
+      var dayIds = checkins[dk] || [];
+      var makeupIds = makeups[dk] || [];
+      var matchedId = null;
+
+      for (var j = 0; j < dayIds.length; j++) {
+        var c = courseMap[dayIds[j]];
+        if (c && c.name && c.name.trim() === nameKey) {
+          matchedId = dayIds[j];
+          break;
+        }
+      }
+
+      if (matchedId) {
+        attendCount += 1;
+        if (makeupIds.indexOf(matchedId) !== -1) {
+          makeupCount += 1;
+          points += POINTS_MAKEUP;
+        } else {
+          points += POINTS_NORMAL;
+        }
+      }
+    }
+
+    // 2. 连续缺勤检测（从未打卡的新用户不生杂草；仅从首次有效打卡日起算，最多回看 28 天）
+    var matchingSlots = courses.filter(function (c) {
+      return c && c.name && c.name.trim() === nameKey;
+    });
+
+    var todayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+    var nowMin = date.getHours() * 60 + date.getMinutes();
+    var earliestCheckin = getEarliestCheckinDate(state, courseMap);
+    var minLookback = addDays(todayStart, -28);
+
+    var consecutiveMisses = 0;
+    if (matchingSlots.length > 0 && earliestCheckin) {
+      var scanStart = earliestCheckin < minLookback ? minLookback : earliestCheckin;
+      for (var cur = new Date(scanStart.getTime()); cur <= todayStart; cur = addDays(cur, 1)) {
+        var curKey = formatDateKey(cur);
+        var curDayIdx = getDayIndex(cur);
+        var isToday = cur.getTime() === todayStart.getTime();
+        var checkedToday = hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey);
+
+        if (checkedToday) {
+          consecutiveMisses = 0;
+          continue;
+        }
+
+        // 检查该日是否有已结束的该课程时段（跳过单双周轮空与课程创建前的历史场次）
+        var hasEndedSlot = false;
+        for (var s = 0; s < matchingSlots.length; s++) {
+          if (matchingSlots[s].day !== curDayIdx) continue;
+          if (!isCourseActiveOnDate(matchingSlots[s], cur, state)) continue;
+          if (isSlotBeforeCourseCreation(matchingSlots[s], cur, periods, date)) continue;
+          if (!isToday) {
+            hasEndedSlot = true;
+            break;
+          }
+          var rng = getCourseRange(matchingSlots[s], periods);
+          if (rng && nowMin >= rng.endMin) {
+            hasEndedSlot = true;
+            break;
+          }
+        }
+
+        if (hasEndedSlot) {
+          consecutiveMisses += 1;
+        }
+      }
+    }
+
+    var hasWeeds = consecutiveMisses >= 2;
+    return {
+      courseName: nameKey,
+      points: points,
+      attendCount: attendCount,
+      makeupCount: makeupCount,
+      levelInfo: getLevelInfo(points),
+      consecutiveMisses: consecutiveMisses,
+      hasWeeds: hasWeeds,
+      gentleNote: hasWeeds ? '它有点想你了，下次到课就会重新焕发光彩哦' : ''
+    };
+  }
+
+  // 汇总小镇所有课程建筑的成长状态映射表（无原型链防 constructor 等保留字碰撞）
+  function getAllBuildingGrowth(state, now) {
+    var result = Object.create(null);
+    var courses = (state && state.courses) || [];
+    for (var i = 0; i < courses.length; i++) {
+      var c = courses[i];
+      if (!c || !c.name) continue;
+      var key = c.name.trim();
+      if (!key || result[key]) continue;
+      result[key] = getBuildingGrowth(key, state, now);
+    }
+    return result;
+  }
+
+  // 计算本周天气（按本周已结束课程的到课打卡率：>=80% 晴，50-79% 多云，<50% 小雨，无课默认晴）
+  function getWeeklyWeather(now, state) {
+    var date = toValidDate(now);
+    var courses = (state && state.courses) || [];
+    var periods = (state && state.periods) || [];
+    if (courses.length === 0) {
+      return { type: 'sunny', label: '晴天', icon: '☀️', rate: null, attended: 0, totalEnded: 0 };
+    }
+
+    var courseMap = buildCourseMap(courses);
+    var todayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+    var nowMin = date.getHours() * 60 + date.getMinutes();
+    var weekMon = getWeekMonday(date);
+
+    var totalEnded = 0;
+    var attended = 0;
+
+    for (var cur = new Date(weekMon.getTime()); cur <= todayStart; cur = addDays(cur, 1)) {
+      var curKey = formatDateKey(cur);
+      var curDayIdx = getDayIndex(cur);
+      var isToday = cur.getTime() === todayStart.getTime();
+
+      // 同一天按课程名去重统计（无原型链防保留字碰撞，且排除课程创建前已结束的历史时段）
+      var seenNames = Object.create(null);
+      for (var i = 0; i < courses.length; i++) {
+        var c = courses[i];
+        if (!c || !c.name || c.day !== curDayIdx) continue;
+        if (!isCourseActiveOnDate(c, cur, state)) continue;
+        var nameKey = c.name.trim();
+        if (!nameKey || seenNames[nameKey]) continue;
+        if (isSlotBeforeCourseCreation(c, cur, periods, date) && !hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey)) {
+          continue;
+        }
+
+        var ended = !isToday;
+        if (isToday) {
+          var rng = getCourseRange(c, periods);
+          ended = Boolean(rng && nowMin >= rng.endMin);
+        }
+
+        if (ended) {
+          seenNames[nameKey] = true;
+          totalEnded += 1;
+          if (hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey)) {
+            attended += 1;
+          }
+        }
+      }
+    }
+
+    if (totalEnded === 0) {
+      return { type: 'sunny', label: '晴天', icon: '☀️', rate: null, attended: 0, totalEnded: 0 };
+    }
+
+    var rate = attended / totalEnded;
+    if (rate >= 0.8) {
+      return { type: 'sunny', label: '晴天', icon: '☀️', rate: rate, attended: attended, totalEnded: totalEnded };
+    }
+    if (rate >= 0.5) {
+      return { type: 'cloudy', label: '多云', icon: '⛅', rate: rate, attended: attended, totalEnded: totalEnded };
+    }
+    return { type: 'rainy', label: '小雨', icon: '🌦️', rate: rate, attended: attended, totalEnded: totalEnded };
+  }
+
+  // 计算最大连续打卡自然日数（按当前有效课程过滤，避免已删孤儿记录失真）
+  function getMaxStreakDays(checkins, courseMap) {
+    var validDates = Object.keys(checkins || {})
+      .filter(function (k) {
+        var list = checkins[k];
+        if (!Array.isArray(list) || list.length === 0) return false;
+        if (!courseMap) return true;
+        for (var i = 0; i < list.length; i++) {
+          if (courseMap[list[i]]) return true;
+        }
+        return false;
+      })
+      .sort();
+
+    if (validDates.length === 0) return 0;
+    var best = 1;
+    var cur = 1;
+    for (var i = 1; i < validDates.length; i++) {
+      var prev = parseDateKey(validDates[i - 1]);
+      var next = parseDateKey(validDates[i]);
+      if (prev && next && Math.round((next - prev) / 86400000) === 1) {
+        cur += 1;
+        if (cur > best) best = cur;
+      } else {
+        cur = 1;
+      }
+    }
+    return best;
+  }
+
+  // 统计达成「全勤一周」的自然周数量（任一自然周内该周实际有效的全部排课均完成打卡，兼容单双周与周次范围）
+  function countFullWeeks(state, now) {
+    var courses = (state && state.courses) || [];
+    if (courses.length === 0) return { count: 0, bestAttended: 0, bestTotal: 0 };
+
+    var courseMap = buildCourseMap(courses);
+    var periods = (state && state.periods) || [];
+    var nowDate = toValidDate(now);
+    var checkins = state.checkins || {};
+    var candidateMondays = Object.create(null);
+    var curMon = getWeekMonday(nowDate);
+    candidateMondays[formatDateKey(curMon)] = curMon;
+
+    var allDates = Object.keys(checkins);
+    for (var k = 0; k < allDates.length; k++) {
+      var dt = parseDateKey(allDates[k]);
+      if (dt) {
+        var mon = getWeekMonday(dt);
+        candidateMondays[formatDateKey(mon)] = mon;
+      }
+    }
+
+    var fullWeekCount = 0;
+    var bestAttended = 0;
+    var bestTotal = 0;
+    var monKeys = Object.keys(candidateMondays);
+    for (var m = 0; m < monKeys.length; m++) {
+      var weekStart = candidateMondays[monKeys[m]];
+      var weekExpected = 0;
+      var weekAttended = 0;
+
+      for (var offset = 0; offset < 7; offset++) {
+        var dayDate = addDays(weekStart, offset);
+        var dayKey = formatDateKey(dayDate);
+        var dayIdx = offset + 1;
+        var expectedNames = [];
+
+        for (var i = 0; i < courses.length; i++) {
+          var c = courses[i];
+          if (!c || !c.name || c.day !== dayIdx) continue;
+          if (!isCourseActiveOnDate(c, dayDate, state)) continue;
+          var key = c.name.trim();
+          if (!key) continue;
+          if (isSlotBeforeCourseCreation(c, dayDate, periods, nowDate) && !hasCourseNameCheckinOnDate(state, courseMap, dayKey, key)) {
+            continue;
+          }
+          if (expectedNames.indexOf(key) === -1) {
+            expectedNames.push(key);
+          }
+        }
+
+        weekExpected += expectedNames.length;
+        for (var e = 0; e < expectedNames.length; e++) {
+          if (hasCourseNameCheckinOnDate(state, courseMap, dayKey, expectedNames[e])) {
+            weekAttended += 1;
+          }
+        }
+      }
+
+      if (weekExpected > 0) {
+        if (weekAttended >= weekExpected) {
+          fullWeekCount += 1;
+        } else if (weekAttended > bestAttended || (weekAttended === bestAttended && bestTotal === 0)) {
+          bestAttended = weekAttended;
+          bestTotal = weekExpected;
+        }
+      }
+    }
+
+    return { count: fullWeekCount, bestAttended: bestAttended, bestTotal: bestTotal };
+  }
+
+  var BADGE_TIERS = [
+    { level: 0, key: 'locked', label: '未解锁', shortLabel: '未解锁' },
+    { level: 1, key: 'bronze', label: '铜牌 Lv1', shortLabel: '铜牌' },
+    { level: 2, key: 'silver', label: '银牌 Lv2', shortLabel: '银牌' },
+    { level: 3, key: 'gold', label: '金牌 Lv3', shortLabel: '金牌' },
+    { level: 4, key: 'radiant', label: '璀璨 MAX', shortLabel: '璀璨' }
+  ];
+
+  function formatBadgeNum(val, decimals) {
+    if (decimals && decimals > 0) {
+      return Number(val || 0).toFixed(decimals).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
+    }
+    return String(Math.floor(val || 0));
+  }
+
+  function buildTieredBadge(def) {
+    var value = typeof def.value === 'number' && isFinite(def.value) ? Math.max(0, def.value) : 0;
+    var thresholds = def.thresholds || [1, 5, 15, 30];
+    var level = 0;
+    for (var i = 0; i < thresholds.length; i++) {
+      if (value >= thresholds[i]) level = i + 1;
+    }
+    var tier = BADGE_TIERS[level] || BADGE_TIERS[0];
+    var isMax = level >= thresholds.length;
+    var prevGoal = level > 0 ? thresholds[level - 1] : 0;
+    var nextTarget = isMax ? thresholds[thresholds.length - 1] : thresholds[level];
+    var nextTier = isMax ? null : BADGE_TIERS[level + 1];
+
+    var progressPct = 100;
+    if (!isMax) {
+      var span = Math.max(0.0001, nextTarget - prevGoal);
+      progressPct = Math.max(0, Math.min(100, Math.round(((value - prevGoal) / span) * 100)));
+    }
+
+    var unit = def.unit || '';
+    var dec = def.decimals || 0;
+    var valStr = formatBadgeNum(value, dec);
+    var nextStr = formatBadgeNum(nextTarget, dec);
+    var progressText;
+    if (def.customProgressText) {
+      progressText = def.customProgressText(value, level, nextTarget, nextTier);
+    } else if (isMax) {
+      progressText = '已满级 ✨ 累计 ' + valStr + ' ' + unit;
+    } else if (level === 0) {
+      progressText = '进度：' + valStr + ' / ' + nextStr + ' ' + unit + '（解锁铜牌）';
+    } else {
+      progressText = '进度：' + valStr + ' / ' + nextStr + ' ' + unit + '（升至' + nextTier.shortLabel + '）';
+    }
+
+    return {
+      id: def.id,
+      name: def.name,
+      icon: def.icon,
+      category: def.category || '校园',
+      desc: def.desc,
+      value: value,
+      unit: unit,
+      thresholds: thresholds,
+      level: level,
+      maxLevel: thresholds.length,
+      tierKey: tier.key,
+      tierLabel: tier.label,
+      tierShort: tier.shortLabel,
+      unlocked: level >= 1,
+      isMax: isMax,
+      nextTarget: nextTarget,
+      progressPct: progressPct,
+      progressText: progressText,
+      tierGuide: thresholds.join(' / ') + (unit ? ' ' + unit : '')
+    };
+  }
+
+  // 评估 15 枚可升级成长勋章（4 阶：铜牌 Lv1 / 银牌 Lv2 / 金牌 Lv3 / 璀璨 MAX；多学期存档时跨学期累计保留进度）
+  function getBadges(state, now) {
+    var safeState = state || { courses: [], periods: [], checkins: {}, makeupCheckins: {} };
+    var termStates = [];
+    if (Array.isArray(safeState.terms) && safeState.terms.length > 0) {
+      for (var ti = 0; ti < safeState.terms.length; ti++) {
+        var tItem = safeState.terms[ti];
+        if (!tItem) continue;
+        termStates.push({
+          courses: tItem.courses || [],
+          periods: tItem.periods || safeState.periods || [],
+          semester: tItem.semester || safeState.semester,
+          checkins: tItem.checkins || {},
+          makeupCheckins: tItem.makeupCheckins || {}
+        });
+      }
+    }
+    if (termStates.length === 0) {
+      termStates.push({
+        courses: safeState.courses || [],
+        periods: safeState.periods || [],
+        semester: safeState.semester,
+        checkins: safeState.checkins || {},
+        makeupCheckins: safeState.makeupCheckins || {}
+      });
+    }
+
+    var totalCheckins = 0;
+    var onTimeCheckins = 0;
+    var earlyBirdCount = 0;
+    var nightOwlCount = 0;
+    var mergedCheckins = {};
+    var mergedCourseMap = Object.create(null);
+    var totalFullWeeks = 0;
+    var bestFullAttended = 0;
+    var bestFullTotal = 0;
+    var uniqueCourseNames = Object.create(null);
+    var uniqueCourseCount = 0;
+    var totalBuildingUpgrades = 0;
+
+    for (var ts = 0; ts < termStates.length; ts++) {
+      var tState = termStates[ts];
+      var courses = tState.courses;
+      var periods = tState.periods;
+      var checkins = tState.checkins;
+      var makeupCheckins = tState.makeupCheckins;
+      var courseMap = buildCourseMap(courses);
+
+      var dateKeys = Object.keys(checkins);
+      for (var i = 0; i < dateKeys.length; i++) {
+        var dk = dateKeys[i];
+        var dayIds = checkins[dk] || [];
+        var dayMakeups = makeupCheckins[dk] || [];
+        for (var j = 0; j < dayIds.length; j++) {
+          var cid = dayIds[j];
+          var c = courseMap[cid];
+          if (!c) continue;
+          totalCheckins += 1;
+          if (!mergedCheckins[dk]) mergedCheckins[dk] = [];
+          if (mergedCheckins[dk].indexOf(cid) === -1) mergedCheckins[dk].push(cid);
+          mergedCourseMap[cid] = c;
+          if (dayMakeups.indexOf(cid) === -1) {
+            onTimeCheckins += 1;
+          }
+          var rng = getCourseRange(c, periods);
+          var isEightAM = rng ? rng.startMin <= 8 * 60 + 10 : c.startPeriod === 1;
+          var isEvening = rng ? rng.startMin >= 18 * 60 : c.startPeriod >= 9;
+          if (isEightAM) earlyBirdCount += 1;
+          if (isEvening) nightOwlCount += 1;
+        }
+      }
+
+      var fw = countFullWeeks(tState, now);
+      totalFullWeeks += fw.count;
+      if (fw.bestAttended > bestFullAttended || (fw.bestAttended === bestFullAttended && fw.bestTotal > bestFullTotal)) {
+        bestFullAttended = fw.bestAttended;
+        bestFullTotal = fw.bestTotal;
+      }
+
+      for (var ci = 0; ci < courses.length; ci++) {
+        var cn = courses[ci] && courses[ci].name ? courses[ci].name.trim() : '';
+        if (cn && !uniqueCourseNames[cn]) {
+          uniqueCourseNames[cn] = true;
+          uniqueCourseCount += 1;
+        }
+      }
+
+      var allGrowth = getAllBuildingGrowth(tState, now);
+      var bNames = Object.keys(allGrowth);
+      for (var b = 0; b < bNames.length; b++) {
+        var lv = allGrowth[bNames[b]].levelInfo.level;
+        if (lv > 1) totalBuildingUpgrades += (lv - 1);
+      }
+    }
+
+    var maxStreak = getMaxStreakDays(mergedCheckins, mergedCourseMap);
+    var fullWeekInfo = { count: totalFullWeeks, bestAttended: bestFullAttended, bestTotal: bestFullTotal };
+
+    // 图书馆自习统计
+    var studySessions = Array.isArray(safeState.studySessions) ? safeState.studySessions : [];
+    var totalStudyMinutes = 0;
+    var maxSingleStudy = 0;
+    var totalEarnedCoins = 0;
+    for (var si = 0; si < studySessions.length; si++) {
+      var sess = studySessions[si];
+      if (!sess) continue;
+      var mins = Math.max(0, Number(sess.minutes) || 0);
+      totalStudyMinutes += mins;
+      if (mins > maxSingleStudy) maxSingleStudy = mins;
+      var sc = typeof sess.coins === 'number' ? sess.coins : Math.floor(mins / 5);
+      totalEarnedCoins += Math.max(0, sc);
+    }
+    var coinMilestone = Math.max(totalEarnedCoins, Math.max(0, Number(safeState.coins) || 0));
+
+    // 校园跑统计
+    var campusRuns = Array.isArray(safeState.campusRuns) ? safeState.campusRuns : [];
+    var totalRunCount = campusRuns.length;
+    var totalRunKm = 0;
+    for (var ri = 0; ri < campusRuns.length; ri++) {
+      totalRunKm += Math.max(0, Number(campusRuns[ri].km) || 0);
+    }
+
+    // 装饰与食堂转盘统计
+    var decoCount = Array.isArray(safeState.decorations) ? safeState.decorations.length : 0;
+    var canteenSpins = Math.max(0, Math.floor(Number(safeState.canteenSpins) || 0));
+
+    return [
+      buildTieredBadge({
+        id: 'first_checkin',
+        name: '到课新星',
+        icon: '🌱',
+        category: '出勤',
+        desc: '累计完成到课打卡（含补卡）',
+        value: totalCheckins,
+        unit: '次',
+        thresholds: [1, 10, 35, 80]
+      }),
+      buildTieredBadge({
+        id: 'on_time_hero',
+        name: '准点赴约',
+        icon: '⏰',
+        category: '出勤',
+        desc: '累计完成按时到课打卡（非补卡）',
+        value: onTimeCheckins,
+        unit: '次',
+        thresholds: [1, 12, 30, 60]
+      }),
+      buildTieredBadge({
+        id: 'streak_3',
+        name: '连击达人',
+        icon: '🔥',
+        category: '出勤',
+        desc: '连续多天保持打卡不断档',
+        value: maxStreak,
+        unit: '天',
+        thresholds: [3, 7, 14, 30]
+      }),
+      buildTieredBadge({
+        id: 'full_week',
+        name: '全勤周冠',
+        icon: '👑',
+        category: '出勤',
+        desc: '单周内所有有效排课全部完成打卡',
+        value: fullWeekInfo.count,
+        unit: '周',
+        thresholds: [1, 2, 5, 10],
+        customProgressText: function (val, lv, nextTarget, nextTier) {
+          if (lv >= 4) return '已满级 ✨ 累计达成 ' + val + ' 个全勤周';
+          if (val === 0) {
+            return fullWeekInfo.bestTotal > 0
+              ? '最佳单周：' + fullWeekInfo.bestAttended + ' / ' + fullWeekInfo.bestTotal + ' 课（解锁铜牌）'
+              : '添加课程并全勤 1 周解锁铜牌';
+          }
+          return '已达成 ' + val + ' / ' + nextTarget + ' 周（升至' + nextTier.shortLabel + '）';
+        }
+      }),
+      buildTieredBadge({
+        id: 'early_bird',
+        name: '早八战神',
+        icon: '🐦',
+        category: '出勤',
+        desc: '累计打卡 8:10 前开课的早课',
+        value: earlyBirdCount,
+        unit: '次',
+        thresholds: [3, 10, 25, 50]
+      }),
+      buildTieredBadge({
+        id: 'night_owl',
+        name: '晚课坚守',
+        icon: '🦉',
+        category: '出勤',
+        desc: '累计打卡 18:00 后开课的晚间课程',
+        value: nightOwlCount,
+        unit: '次',
+        thresholds: [1, 5, 15, 30]
+      }),
+      buildTieredBadge({
+        id: 'architect',
+        name: '小镇建筑师',
+        icon: '🏛️',
+        category: '成长',
+        desc: '让课程建筑不断升级（累计建筑升级次）',
+        value: totalBuildingUpgrades,
+        unit: '级',
+        thresholds: [1, 4, 10, 20]
+      }),
+      buildTieredBadge({
+        id: 'course_planner',
+        name: '满课学者',
+        icon: '📚',
+        category: '成长',
+        desc: '在课表小镇建起更多不同的课程建筑',
+        value: uniqueCourseCount,
+        unit: '门',
+        thresholds: [3, 6, 10, 15]
+      }),
+      buildTieredBadge({
+        id: 'study_minutes',
+        name: '图书馆常客',
+        icon: '📖',
+        category: '校园',
+        desc: '在图书馆累计专注自习时长',
+        value: totalStudyMinutes,
+        unit: '分钟',
+        thresholds: [30, 180, 600, 1800]
+      }),
+      buildTieredBadge({
+        id: 'study_deep',
+        name: '深度专注者',
+        icon: '🎯',
+        category: '校园',
+        desc: '单次图书馆连续专注最高时长',
+        value: maxSingleStudy,
+        unit: '分钟',
+        thresholds: [25, 60, 120, 180]
+      }),
+      buildTieredBadge({
+        id: 'campus_run_count',
+        name: '操场追风者',
+        icon: '🏃',
+        category: '校园',
+        desc: '累计在操场记录校园跑次数',
+        value: totalRunCount,
+        unit: '次',
+        thresholds: [1, 5, 15, 35]
+      }),
+      buildTieredBadge({
+        id: 'campus_run_km',
+        name: '耐力长跑家',
+        icon: '🏅',
+        category: '校园',
+        desc: '累计校园跑总公里数',
+        value: Math.round(totalRunKm * 100) / 100,
+        unit: 'km',
+        decimals: 1,
+        thresholds: [3, 15, 42, 100]
+      }),
+      buildTieredBadge({
+        id: 'coin_collector',
+        name: '小镇理财家',
+        icon: '💰',
+        category: '成长',
+        desc: '通过自习累计收获小镇金币',
+        value: coinMilestone,
+        unit: '金币',
+        thresholds: [10, 50, 200, 600]
+      }),
+      buildTieredBadge({
+        id: 'town_decorator',
+        name: '园林装扮师',
+        icon: '🌿',
+        category: '成长',
+        desc: '在小镇草地上摆放装饰装点校园',
+        value: decoCount,
+        unit: '件',
+        thresholds: [1, 3, 6, 10]
+      }),
+      buildTieredBadge({
+        id: 'canteen_foodie',
+        name: '食堂美食家',
+        icon: '🍜',
+        category: '校园',
+        desc: '使用食堂「今天吃什么」转盘抽签',
+        value: canteenSpins,
+        unit: '次',
+        thresholds: [1, 5, 15, 35]
+      })
+    ];
+  }
+
+  function diffBadgeUpgrades(beforeBadges, afterBadges) {
+    var prevMap = Object.create(null);
+    var beforeList = beforeBadges || [];
+    for (var i = 0; i < beforeList.length; i++) {
+      prevMap[beforeList[i].id] = beforeList[i].level || 0;
+    }
+    var newlyUnlocked = [];
+    var upgraded = [];
+    var afterList = afterBadges || [];
+    for (var j = 0; j < afterList.length; j++) {
+      var b = afterList[j];
+      var prevLv = prevMap[b.id] || 0;
+      if (b.level > prevLv) {
+        if (prevLv === 0) newlyUnlocked.push(b);
+        else upgraded.push(b);
+      }
+    }
+    return { newlyUnlocked: newlyUnlocked, upgraded: upgraded };
+  }
+
+  // 执行打卡/补卡并返回升级与新解锁/升级徽章反馈
+  function performCheckin(courseId, now, isMakeup) {
+    var date = toValidDate(now);
+    var dateKey = formatDateKey(date);
+    var beforeState = TT.store.getStateSnapshot();
+    var targetCourse = null;
+    for (var i = 0; i < beforeState.courses.length; i++) {
+      if (beforeState.courses[i].id === courseId) {
+        targetCourse = beforeState.courses[i];
+        break;
+      }
+    }
+    if (!targetCourse) return { ok: false, reason: 'not_found' };
+
+    // 按当前时间重新校验打卡资格与类型（防止停留页面过期按钮在课后仍按正常打卡计分）
+    var todayDay = getDayIndex(date);
+    if (targetCourse.day !== todayDay || !isCourseActiveOnDate(targetCourse, date, beforeState)) {
+      return { ok: false, reason: 'not_scheduled' };
+    }
+    var range = getCourseRange(targetCourse, beforeState.periods || []);
+    var actualIsMakeup = Boolean(isMakeup);
+    if (range) {
+      var nowMin = date.getHours() * 60 + date.getMinutes();
+      if (nowMin < range.startMin - 10) {
+        return { ok: false, reason: 'too_early' };
+      }
+      actualIsMakeup = nowMin >= range.endMin;
+    }
+
+    var courseName = targetCourse.name.trim();
+    var beforeGrowth = getBuildingGrowth(courseName, beforeState, date);
+    var beforeBadges = getBadges(beforeState, date);
+
+    var res = TT.store.recordCheckin(dateKey, courseId, actualIsMakeup);
+    if (!res.ok) return res;
+
+    var afterState = TT.store.getStateSnapshot();
+    var afterGrowth = getBuildingGrowth(courseName, afterState, date);
+    var afterBadges = getBadges(afterState, date);
+    var badgeDiff = diffBadgeUpgrades(beforeBadges, afterBadges);
+
+    return {
+      ok: true,
+      courseName: courseName,
+      isMakeup: actualIsMakeup,
+      pointsAdded: actualIsMakeup ? POINTS_MAKEUP : POINTS_NORMAL,
+      leveledUp: afterGrowth.levelInfo.level > beforeGrowth.levelInfo.level,
+      newLevel: afterGrowth.levelInfo.level,
+      clearedWeeds: beforeGrowth.hasWeeds && !afterGrowth.hasWeeds,
+      newlyUnlockedBadges: badgeDiff.newlyUnlocked,
+      upgradedBadges: badgeDiff.upgraded
+    };
+  }
+
+  TT.growth = {
+    POINTS_NORMAL: POINTS_NORMAL,
+    POINTS_MAKEUP: POINTS_MAKEUP,
+    LEVELS: LEVELS,
+    BADGE_TIERS: BADGE_TIERS,
+    formatDateKey: formatDateKey,
+    getLevelInfo: getLevelInfo,
+    getCheckinStateForCourse: getCheckinStateForCourse,
+    getActiveCheckinTarget: getActiveCheckinTarget,
+    getCourseTodayCheckinStatus: getCourseTodayCheckinStatus,
+    getBuildingGrowth: getBuildingGrowth,
+    getAllBuildingGrowth: getAllBuildingGrowth,
+    getWeeklyWeather: getWeeklyWeather,
+    getBadges: getBadges,
+    diffBadgeUpgrades: diffBadgeUpgrades,
+    performCheckin: performCheckin
+  };
+})(window.TT = window.TT || {});

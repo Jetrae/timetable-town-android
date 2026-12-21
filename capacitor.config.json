@@ -1,0 +1,27 @@
+{
+  "appId": "com.timetabletown.app",
+  "appName": "课表小镇",
+  "webDir": "src",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 400,
+      "launchAutoHide": true,
+      "androidSplashResourceName": "splash_bg",
+      "androidScaleType": "CENTER_INSIDE",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "overlaysWebView": true
+    },
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_town",
+      "iconColor": "#e76f51"
+    }
+  }
+}

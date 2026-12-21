@@ -1,0 +1,30 @@
+{
+  "name": "timetable-town",
+  "description": "课表小镇 (Timetable Town) - Android Mobile App",
+  "scripts": {
+    "cap:copy": "npx cap copy android",
+    "cap:sync": "npx cap sync android",
+    "android:debug": "pwsh -NoProfile -Command \"npx cap sync android; Push-Location android; ./gradlew.bat assembleDebug; Pop-Location\"",
+    "android:release": "pwsh -NoProfile -Command \"npx cap sync android; Push-Location android; ./gradlew.bat assembleRelease; Pop-Location\"",
+    "android:install": "pwsh -NoProfile -Command \"adb install -r android/app/build/outputs/apk/debug/app-debug.apk\"",
+    "android:install-release": "pwsh -NoProfile -Command \"adb install -r android/app/build/outputs/apk/release/app-release.apk\""
+  },
+  "version": "2.1.1",
+  "private": true,
+  "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/clipboard": "^9.0.2",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/haptics": "^9.0.0",
+    "@capacitor/local-notifications": "^9.0.0",
+    "@capacitor/preferences": "^9.0.2",
+    "@capacitor/share": "^9.0.2",
+    "@capacitor/splash-screen": "^9.0.2",
+    "@capacitor/status-bar": "^9.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0"
+  }
+}
