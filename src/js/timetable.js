@@ -832,7 +832,357 @@
     attachWeekSwipe(scrollWrap, scrollWrap, scrollWrap, viewingWeek, totalWeeks, onWeekChange, crossOpts);
   }
 
-  // 渲染今日视图（按当前周次过滤单双周，并展示学分/老师/自定义时间/备注）
+  function formatShortDateTime(ms) {
+    var d = new Date(ms);
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  function formatHomeworkDueMeta(dueAt, nowMs) {
+    var diff = dueAt - nowMs;
+    var DAY_MS = 24 * 60 * 60 * 1000;
+    if (diff <= 0) {
+      var overMins = Math.max(1, Math.floor(Math.abs(diff) / 60000));
+      var overStr;
+      if (overMins < 60) overStr = overMins + '分钟';
+      else if (overMins < 1440) overStr = Math.floor(overMins / 60) + '小时';
+      else overStr = Math.floor(overMins / 1440) + '天';
+      return {
+        status: 'overdue',
+        badgeText: '已超时 ' + overStr,
+        dueText: '截止 ' + formatShortDateTime(dueAt)
+      };
+    }
+    if (diff <= DAY_MS) {
+      var leftMins = Math.max(1, Math.ceil(diff / 60000));
+      var leftStr = leftMins < 60
+        ? leftMins + '分钟'
+        : Math.floor(leftMins / 60) + '小时' + (leftMins % 60 > 0 ? (leftMins % 60) + '分' : '');
+      return {
+        status: 'urgent',
+        badgeText: '24h内 · 剩 ' + leftStr,
+        dueText: '截止 ' + formatShortDateTime(dueAt)
+      };
+    }
+    var days = Math.floor(diff / DAY_MS);
+    var remHours = Math.floor((diff % DAY_MS) / 3600000);
+    return {
+      status: 'normal',
+      badgeText: remHours > 0 ? '剩 ' + days + '天' + remHours + '小时' : '剩 ' + days + '天',
+      dueText: '截止 ' + formatShortDateTime(dueAt)
+    };
+  }
+
+  function createStarStripEl(stars) {
+    var count = Math.max(0, Math.min(6, parseInt(stars, 10) || 0));
+    var wrap = document.createElement('span');
+    wrap.className = 'task-stars-strip' + (count === 0 ? ' is-zero' : '');
+    wrap.setAttribute('aria-label', count + ' 颗星重要级');
+    if (count === 0) {
+      wrap.textContent = '0★';
+      return wrap;
+    }
+    var ns = 'http://www.w3.org/2000/svg';
+    for (var i = 0; i < count; i++) {
+      var svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('width', '13');
+      svg.setAttribute('height', '13');
+      svg.setAttribute('class', 'task-star-svg is-filled');
+      svg.setAttribute('aria-hidden', 'true');
+      var path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', 'M12 2.2l2.92 5.92 6.53.95-4.73 4.61 1.12 6.5L12 17.1l-5.84 3.08 1.12-6.5L2.55 9.07l6.53-.95L12 2.2z');
+      svg.appendChild(path);
+      wrap.appendChild(svg);
+    }
+    return wrap;
+  }
+
+  function renderTodayPinnedItems(section, state, now, handlers) {
+    var nowMs = now.getTime();
+    var activeHomeworks = (state.homeworks || []).filter(function (h) { return h && !h.completed; });
+    var pinnedNotes = (state.courseNotes || []).filter(function (n) { return n && n.pinToToday; });
+    var pinnedRemarks = (state.remarks || []).filter(function (r) { return r && r.pinToToday; });
+
+    if (TT.store && typeof TT.store.sortHomeworks === 'function') {
+      activeHomeworks = TT.store.sortHomeworks(activeHomeworks, 'due', 'asc');
+    }
+    if (TT.store && typeof TT.store.sortCourseNotes === 'function') {
+      pinnedNotes = TT.store.sortCourseNotes(pinnedNotes, 'remind', 'asc', nowMs);
+    }
+    if (TT.store && typeof TT.store.sortRemarks === 'function') {
+      pinnedRemarks = TT.store.sortRemarks(pinnedRemarks, 'remind', 'asc', nowMs);
+    }
+
+    var totalItems = activeHomeworks.length + pinnedNotes.length + pinnedRemarks.length;
+
+    var block = document.createElement('div');
+    block.className = 'today-items-section';
+
+    var head = document.createElement('div');
+    head.className = 'today-items-head';
+
+    var headLeft = document.createElement('div');
+    headLeft.className = 'today-items-head-left';
+
+    var title = document.createElement('h3');
+    title.className = 'today-items-title';
+    title.textContent = '📋 今日事项';
+    headLeft.appendChild(title);
+
+    var counts = [];
+    if (activeHomeworks.length > 0) counts.push('作业 ' + activeHomeworks.length);
+    if (pinnedNotes.length > 0) counts.push('记要 ' + pinnedNotes.length);
+    if (pinnedRemarks.length > 0) counts.push('备注 ' + pinnedRemarks.length);
+    if (counts.length > 0) {
+      var countPill = document.createElement('span');
+      countPill.className = 'count-badge count-badge-inline';
+      countPill.textContent = counts.join(' · ');
+      headLeft.appendChild(countPill);
+    }
+
+    head.appendChild(headLeft);
+
+    if (handlers && typeof handlers.onOpenItems === 'function') {
+      var allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'btn btn-ghost btn-tiny today-items-more-btn';
+      allBtn.textContent = '全部事项 ›';
+      allBtn.addEventListener('click', function () {
+        if (TT.native) TT.native.haptic('selection');
+        handlers.onOpenItems('homework');
+      });
+      head.appendChild(allBtn);
+    }
+
+    block.appendChild(head);
+
+    if (totalItems === 0) {
+      var emptyBox = document.createElement('div');
+      emptyBox.className = 'today-items-empty';
+      emptyBox.textContent = '暂无常驻今日的作业、记要或备注，点击课程旁「记一笔」或上方「备注」即可记录';
+      block.appendChild(emptyBox);
+      section.appendChild(block);
+      return;
+    }
+
+    var listWrap = document.createElement('div');
+    listWrap.className = 'today-task-list';
+
+    // 1. 作业（常驻今日，左侧带「已完成☑️」勾选）
+    for (var i = 0; i < activeHomeworks.length; i++) {
+      (function (hw) {
+        var dueMeta = formatHomeworkDueMeta(hw.dueAt, nowMs);
+        var card = document.createElement('div');
+        card.className = 'today-task-card is-homework' +
+          (dueMeta.status === 'overdue' ? ' is-overdue' : (dueMeta.status === 'urgent' ? ' is-urgent' : ''));
+
+        var checkBtn = document.createElement('button');
+        checkBtn.type = 'button';
+        checkBtn.className = 'hw-check-btn';
+        checkBtn.setAttribute('role', 'checkbox');
+        checkBtn.setAttribute('aria-checked', 'false');
+        checkBtn.setAttribute('aria-label', '完成作业：' + hw.content);
+        checkBtn.title = '勾选已完成（完成后自动隐藏）';
+
+        var checkBox = document.createElement('span');
+        checkBox.className = 'hw-check-box';
+        checkBox.setAttribute('aria-hidden', 'true');
+        checkBtn.appendChild(checkBox);
+
+        checkBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          if (handlers && typeof handlers.onToggleHomework === 'function') {
+            handlers.onToggleHomework(hw);
+          }
+        });
+
+        var body = document.createElement('div');
+        body.className = 'today-task-body';
+
+        var metaRow = document.createElement('div');
+        metaRow.className = 'today-task-meta';
+
+        var kindPill = document.createElement('span');
+        kindPill.className = 'task-kind-pill is-homework';
+        kindPill.textContent = '作业';
+        metaRow.appendChild(kindPill);
+
+        if (hw.courseName) {
+          var cPill = document.createElement('span');
+          cPill.className = 'task-course-pill';
+          var dot = document.createElement('span');
+          dot.className = 'task-course-dot';
+          dot.style.backgroundColor = hw.courseColor || '#e76f51';
+          cPill.appendChild(dot);
+          var cTxt = document.createElement('span');
+          cTxt.textContent = hw.courseName;
+          cPill.appendChild(cTxt);
+          metaRow.appendChild(cPill);
+        }
+
+        metaRow.appendChild(createStarStripEl(hw.stars));
+
+        var contentEl = document.createElement('div');
+        contentEl.className = 'today-task-content';
+        contentEl.textContent = hw.content;
+
+        var footRow = document.createElement('div');
+        footRow.className = 'today-task-foot';
+
+        var dueTxt = document.createElement('span');
+        dueTxt.className = 'task-time-text';
+        dueTxt.textContent = dueMeta.dueText;
+
+        var statusPill = document.createElement('span');
+        statusPill.className = 'task-status-pill is-' + dueMeta.status;
+        statusPill.textContent = dueMeta.badgeText;
+
+        footRow.appendChild(dueTxt);
+        footRow.appendChild(statusPill);
+
+        body.appendChild(metaRow);
+        body.appendChild(contentEl);
+        body.appendChild(footRow);
+
+        card.appendChild(checkBtn);
+        card.appendChild(body);
+
+        card.addEventListener('click', function (ev) {
+          if (ev.target && ev.target.closest && ev.target.closest('button')) return;
+          if (handlers && typeof handlers.onEditHomework === 'function') {
+            handlers.onEditHomework(hw);
+          }
+        });
+
+        listWrap.appendChild(card);
+      })(activeHomeworks[i]);
+    }
+
+    // 2. 放于「今日」的记要
+    for (var j = 0; j < pinnedNotes.length; j++) {
+      (function (cn) {
+        var card = document.createElement('div');
+        card.className = 'today-task-card is-note';
+
+        var bar = document.createElement('span');
+        bar.className = 'today-task-accent';
+        bar.style.backgroundColor = cn.courseColor || '#5fa8d3';
+
+        var body = document.createElement('div');
+        body.className = 'today-task-body';
+
+        var metaRow = document.createElement('div');
+        metaRow.className = 'today-task-meta';
+
+        var kindPill = document.createElement('span');
+        kindPill.className = 'task-kind-pill is-note';
+        kindPill.textContent = '记要';
+        metaRow.appendChild(kindPill);
+
+        if (cn.courseName) {
+          var cPill = document.createElement('span');
+          cPill.className = 'task-course-pill';
+          var dot = document.createElement('span');
+          dot.className = 'task-course-dot';
+          dot.style.backgroundColor = cn.courseColor || '#5fa8d3';
+          cPill.appendChild(dot);
+          var cTxt = document.createElement('span');
+          cTxt.textContent = cn.courseName;
+          cPill.appendChild(cTxt);
+          metaRow.appendChild(cPill);
+        }
+
+        metaRow.appendChild(createStarStripEl(cn.stars));
+
+        var contentEl = document.createElement('div');
+        contentEl.className = 'today-task-content';
+        contentEl.textContent = cn.content;
+
+        body.appendChild(metaRow);
+        body.appendChild(contentEl);
+
+        if (cn.remindEnabled && cn.reminders && cn.reminders.length > 0) {
+          var primaryTs = TT.store && typeof TT.store.getPrimaryReminderTime === 'function'
+            ? TT.store.getPrimaryReminderTime(cn, nowMs)
+            : cn.reminders[0];
+          var footRow = document.createElement('div');
+          footRow.className = 'today-task-foot';
+          var remPill = document.createElement('span');
+          remPill.className = 'task-remind-pill' + (primaryTs <= nowMs ? ' is-past' : '');
+          remPill.textContent = '🔔 ' + formatShortDateTime(primaryTs) + (cn.reminders.length > 1 ? ' (共' + cn.reminders.length + '次)' : '');
+          footRow.appendChild(remPill);
+          body.appendChild(footRow);
+        }
+
+        card.appendChild(bar);
+        card.appendChild(body);
+        card.addEventListener('click', function () {
+          if (handlers && typeof handlers.onEditCourseNote === 'function') {
+            handlers.onEditCourseNote(cn);
+          }
+        });
+        listWrap.appendChild(card);
+      })(pinnedNotes[j]);
+    }
+
+    // 3. 放于「今日」的备注（全局重要通知）
+    for (var k = 0; k < pinnedRemarks.length; k++) {
+      (function (rm) {
+        var card = document.createElement('div');
+        card.className = 'today-task-card is-remark';
+
+        var bar = document.createElement('span');
+        bar.className = 'today-task-accent is-remark-accent';
+
+        var body = document.createElement('div');
+        body.className = 'today-task-body';
+
+        var metaRow = document.createElement('div');
+        metaRow.className = 'today-task-meta';
+
+        var kindPill = document.createElement('span');
+        kindPill.className = 'task-kind-pill is-remark';
+        kindPill.textContent = '备注';
+        metaRow.appendChild(kindPill);
+
+        metaRow.appendChild(createStarStripEl(rm.stars));
+
+        var contentEl = document.createElement('div');
+        contentEl.className = 'today-task-content';
+        contentEl.textContent = rm.content;
+
+        body.appendChild(metaRow);
+        body.appendChild(contentEl);
+
+        if (rm.remindEnabled && rm.reminders && rm.reminders.length > 0) {
+          var primaryTsR = TT.store && typeof TT.store.getPrimaryReminderTime === 'function'
+            ? TT.store.getPrimaryReminderTime(rm, nowMs)
+            : rm.reminders[0];
+          var footRowR = document.createElement('div');
+          footRowR.className = 'today-task-foot';
+          var remPillR = document.createElement('span');
+          remPillR.className = 'task-remind-pill' + (primaryTsR <= nowMs ? ' is-past' : '');
+          remPillR.textContent = '🔔 ' + formatShortDateTime(primaryTsR) + (rm.reminders.length > 1 ? ' (共' + rm.reminders.length + '次)' : '');
+          footRowR.appendChild(remPillR);
+          body.appendChild(footRowR);
+        }
+
+        card.appendChild(bar);
+        card.appendChild(body);
+        card.addEventListener('click', function () {
+          if (handlers && typeof handlers.onEditRemark === 'function') {
+            handlers.onEditRemark(rm);
+          }
+        });
+        listWrap.appendChild(card);
+      })(pinnedRemarks[k]);
+    }
+
+    block.appendChild(listWrap);
+    section.appendChild(block);
+  }
+
+  // 渲染今日视图（按当前周次过滤单双周，并展示学分/老师/自定义时间/备注 + 今日事项）
   function renderTodayView(container, state, handlers) {
     var now = (handlers && handlers.now) || new Date();
     var todayDay = getTodayDayIndex(now);
@@ -883,6 +1233,9 @@
     dateWrap.appendChild(dateTitle);
     dateWrap.appendChild(dateSub);
 
+    var bannerActions = document.createElement('div');
+    bannerActions.className = 'today-banner-actions';
+
     var addTodayBtn = document.createElement('button');
     addTodayBtn.type = 'button';
     addTodayBtn.className = 'btn btn-secondary btn-compact';
@@ -893,10 +1246,25 @@
       }
     });
 
+    var addRemarkBtn = document.createElement('button');
+    addRemarkBtn.type = 'button';
+    addRemarkBtn.id = 'btn-today-remark';
+    addRemarkBtn.className = 'btn btn-primary btn-compact';
+    addRemarkBtn.textContent = '📝 备注';
+    addRemarkBtn.addEventListener('click', function () {
+      if (TT.native) TT.native.haptic('selection');
+      if (handlers && typeof handlers.onAddRemark === 'function') {
+        handlers.onAddRemark();
+      }
+    });
+
+    bannerActions.appendChild(addTodayBtn);
+    bannerActions.appendChild(addRemarkBtn);
+
     var isReadOnly = Boolean(handlers && handlers.readOnly);
     banner.appendChild(dateWrap);
     if (!isReadOnly) {
-      banner.appendChild(addTodayBtn);
+      banner.appendChild(bannerActions);
     }
     section.appendChild(banner);
 
@@ -911,7 +1279,9 @@
 
       var freeText = document.createElement('p');
       freeText.className = 'today-free-text';
-      if (!semInfo.inRange && naturalTermToday && activeTermToday && naturalTermToday.id !== activeTermToday.id) {
+      if (!state.courses || state.courses.length === 0) {
+        freeText.textContent = '当前学期还没有课程，点击上方「+ 今日加课」或导入课表吧';
+      } else if (!semInfo.inRange && naturalTermToday && activeTermToday && naturalTermToday.id !== activeTermToday.id) {
         freeText.textContent = '当前查看的是「' + activeTermToday.label + '」，今天正值「' + naturalTermToday.label + '」上课期间';
       } else {
         freeText.textContent = '今天没课，去图书馆逛逛？';
@@ -919,7 +1289,16 @@
 
       freeCard.appendChild(freeIcon);
       freeCard.appendChild(freeText);
-      if (!semInfo.inRange && naturalTermToday && activeTermToday && naturalTermToday.id !== activeTermToday.id && handlers && typeof handlers.onSwitchTerm === 'function') {
+      if ((!state.courses || state.courses.length === 0) && handlers && handlers.onOpenImport) {
+        var emptyTodayImportBtn = document.createElement('button');
+        emptyTodayImportBtn.type = 'button';
+        emptyTodayImportBtn.className = 'btn btn-secondary';
+        emptyTodayImportBtn.textContent = '📥 导入课表';
+        emptyTodayImportBtn.addEventListener('click', function () {
+          handlers.onOpenImport();
+        });
+        freeCard.appendChild(emptyTodayImportBtn);
+      } else if (!semInfo.inRange && naturalTermToday && activeTermToday && naturalTermToday.id !== activeTermToday.id && handlers && typeof handlers.onSwitchTerm === 'function') {
         var backCurTermBtn = document.createElement('button');
         backCurTermBtn.type = 'button';
         backCurTermBtn.className = 'btn btn-primary';
@@ -931,6 +1310,9 @@
         freeCard.appendChild(backCurTermBtn);
       }
       section.appendChild(freeCard);
+      if (!isReadOnly) {
+        renderTodayPinnedItems(section, state, now, handlers);
+      }
       container.appendChild(section);
       return;
     }
@@ -1020,6 +1402,20 @@
           ? TT.growth.getCourseTodayCheckinStatus(c, now, state)
           : { state: 'upcoming', isMakeup: false };
 
+        if (!isReadOnly && handlers && typeof handlers.onQuickNote === 'function') {
+          var btnQuickNote = document.createElement('button');
+          btnQuickNote.type = 'button';
+          btnQuickNote.className = 'btn btn-quick-note';
+          btnQuickNote.textContent = '记一笔';
+          btnQuickNote.setAttribute('aria-label', '为 ' + c.name + ' 记一笔（作业或记要）');
+          btnQuickNote.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            if (TT.native) TT.native.haptic('selection');
+            handlers.onQuickNote(c);
+          });
+          actionZone.appendChild(btnQuickNote);
+        }
+
         if (isReadOnly) {
           var roHint = document.createElement('span');
           roHint.className = 'today-item-edit';
@@ -1081,6 +1477,9 @@
     }
 
     section.appendChild(list);
+    if (!isReadOnly) {
+      renderTodayPinnedItems(section, state, now, handlers);
+    }
     container.appendChild(section);
   }
 
@@ -1099,15 +1498,15 @@
     }
 
     container.textContent = '';
+    if (view === 'today') {
+      renderTodayView(container, state, handlers);
+      return;
+    }
     if (!state.courses || state.courses.length === 0) {
       renderEmptyState(container, handlers);
       return;
     }
-    if (view === 'today') {
-      renderTodayView(container, state, handlers);
-    } else {
-      renderWeekView(container, state, handlers, prevWeekSnapshot);
-    }
+    renderWeekView(container, state, handlers, prevWeekSnapshot);
   }
 
   // ==================== 完整大学课程多时段表单弹窗 ====================
@@ -1919,6 +2318,9 @@
   TT.timetable = {
     DAY_LABELS: DAY_LABELS,
     getTodayDayIndex: getTodayDayIndex,
+    formatShortDateTime: formatShortDateTime,
+    formatHomeworkDueMeta: formatHomeworkDueMeta,
+    createStarStripEl: createStarStripEl,
     render: render,
     initForm: initForm,
     openForm: openForm,

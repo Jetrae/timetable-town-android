@@ -72,6 +72,28 @@
   // 周视图当前浏览周次
   var viewingWeek = null;
 
+  // 事项管理（作业 / 记要 / 备注）与编辑器状态
+  var activeItemsTab = 'homework';
+  var itemsSortState = {
+    homework: { key: 'due', dir: 'asc' },
+    note: { key: 'remind', dir: 'asc' },
+    remark: { key: 'remind', dir: 'asc' }
+  };
+  var showCompletedHomeworks = false;
+  var quickNoteCourse = null;
+  var itemEditorState = {
+    kind: 'homework',
+    editingId: null,
+    courseName: '',
+    courseColor: '#e76f51',
+    dueDate: '',
+    dueTime: '23:59',
+    remindEnabled: false,
+    reminders: [],
+    stars: 0,
+    pinToToday: true
+  };
+
   function getActiveViewingWeek(state, now) {
     var semInfo = TT.store.getSemesterWeek(now, state && state.semester);
     if (typeof viewingWeek !== 'number' || isNaN(viewingWeek)) {
@@ -118,6 +140,9 @@
       }
     }
     var order = [
+      dom.itemEditorModal,
+      dom.quickNoteModal,
+      dom.itemsModal,
       document.getElementById('course-modal'),
       dom.importModal,
       dom.semesterModal,
@@ -141,6 +166,9 @@
   function closeModalByElement(modalEl) {
     if (!modalEl) return false;
     if (modalEl === dom.confirmModal) { closeConfirm(); return true; }
+    if (modalEl === dom.itemEditorModal) { closeItemEditorModal(); return true; }
+    if (modalEl === dom.quickNoteModal) { closeQuickNoteModal(); return true; }
+    if (modalEl === dom.itemsModal) { closeItemsModal(); return true; }
     if (modalEl === document.getElementById('course-modal')) {
       if (TT.timetable && typeof TT.timetable.closeForm === 'function') TT.timetable.closeForm();
       popOpenModal(modalEl);
@@ -175,6 +203,9 @@
     closeMoreMenu();
     if (TT.pickers && typeof TT.pickers.closeTop === 'function') TT.pickers.closeTop();
     if (dom.confirmModal && !dom.confirmModal.hidden) closeConfirm();
+    if (dom.itemEditorModal && !dom.itemEditorModal.hidden) closeItemEditorModal();
+    if (dom.quickNoteModal && !dom.quickNoteModal.hidden) closeQuickNoteModal();
+    if (dom.itemsModal && !dom.itemsModal.hidden) closeItemsModal();
     if (TT.timetable && typeof TT.timetable.isFormOpen === 'function' && TT.timetable.isFormOpen()) {
       TT.timetable.closeForm();
     }
@@ -298,8 +329,36 @@
   }
 
   function syncNativeRemindersQuietly() {
-    if (TT.native && TT.native.isNative() && TT.native.isRemindersEnabled()) {
-      TT.native.syncClassReminders(TT.store.getStateSnapshot(), false);
+    var snap = TT.store.getStateSnapshot();
+    if (TT.native && TT.native.isNative()) {
+      if (TT.native.isRemindersEnabled()) {
+        TT.native.syncClassReminders(snap, false);
+      }
+      if (typeof TT.native.syncItemReminders === 'function') {
+        TT.native.syncItemReminders(snap, false);
+      }
+    }
+  }
+
+  function syncNativeItemReminders(forcePrompt) {
+    if (!TT.native || !TT.native.isNative() || typeof TT.native.syncItemReminders !== 'function') {
+      return Promise.resolve({ ok: false, reason: 'not_native' });
+    }
+    return TT.native.syncItemReminders(TT.store.getStateSnapshot(), Boolean(forcePrompt));
+  }
+
+  function updateHeaderItemsBadge() {
+    if (!dom.headerItemsBadge || !TT.store || typeof TT.store.getHomeworks !== 'function') return;
+    var hws = TT.store.getHomeworks();
+    var pendingCount = 0;
+    for (var i = 0; i < hws.length; i++) {
+      if (hws[i] && !hws[i].completed) pendingCount += 1;
+    }
+    if (pendingCount > 0) {
+      dom.headerItemsBadge.textContent = pendingCount > 99 ? '99+' : String(pendingCount);
+      dom.headerItemsBadge.hidden = false;
+    } else {
+      dom.headerItemsBadge.hidden = true;
     }
   }
 
@@ -953,8 +1012,10 @@
     if (!switched) return;
     viewingWeek = null;
     updateBadgeMenuLabel();
+    updateHeaderItemsBadge();
     syncNativeRemindersQuietly();
     renderApp({ snapWalker: true });
+    if (dom.itemsModal && !dom.itemsModal.hidden) renderItemsModal();
     showToast(customToast || ('🎓 已切换至「' + switched.label + '」课表'), true);
   }
 
@@ -967,6 +1028,7 @@
     var dir = animMeta && animMeta.dir ? animMeta.dir : (edge === 'next' ? 1 : -1);
     var fromOffsetPx = animMeta && typeof animMeta.fromOffsetPx === 'number' ? animMeta.fromOffsetPx : 0;
     updateBadgeMenuLabel();
+    updateHeaderItemsBadge();
     syncNativeRemindersQuietly();
     renderApp({ weekTransition: { dir: dir, fromOffsetPx: fromOffsetPx } });
     showToast('✨ 已无缝衔接至「' + switched.label + '」第 ' + viewingWeek + ' 周');
@@ -1088,6 +1150,7 @@
                 updateSemesterPreview();
                 renderSemesterTermsList();
                 viewingWeek = null;
+                updateHeaderItemsBadge();
                 syncNativeRemindersQuietly();
                 renderApp({ snapWalker: true });
                 showToast('已删除「' + t.label + '」学期存档');
@@ -2120,10 +2183,16 @@
     closeMoreMenu();
     var snap = TT.store.getStateSnapshot();
     var checkinDays = Object.keys(snap.checkins || {}).length;
+    var hwCount = (snap.homeworks || []).length;
+    var noteCount = (snap.courseNotes || []).length;
+    var remarkCount = (snap.remarks || []).length;
     var hasAnyData =
       snap.courses.length > 0 ||
       checkinDays > 0 ||
       Object.keys(snap.makeupCheckins || {}).length > 0 ||
+      hwCount > 0 ||
+      noteCount > 0 ||
+      remarkCount > 0 ||
       snap.decorations.length > 0 ||
       snap.coins > 0 ||
       snap.studySessions.length > 0 ||
@@ -2138,6 +2207,9 @@
     var summaryParts = [];
     if (snap.courses.length > 0) summaryParts.push(snap.courses.length + ' 个课程时段');
     if (checkinDays > 0) summaryParts.push(checkinDays + ' 天打卡');
+    if (hwCount > 0) summaryParts.push(hwCount + ' 条作业');
+    if (noteCount > 0) summaryParts.push(noteCount + ' 条记要');
+    if (remarkCount > 0) summaryParts.push(remarkCount + ' 条备注');
     if (snap.studySessions.length > 0) summaryParts.push(snap.studySessions.length + ' 次自习');
     if (snap.campusRuns && snap.campusRuns.length > 0) summaryParts.push(snap.campusRuns.length + ' 次校园跑');
     if (snap.coins > 0) summaryParts.push(snap.coins + ' 金币');
@@ -2147,14 +2219,14 @@
     if (TT.native) TT.native.haptic('warning');
     openConfirm({
       title: '⚠️ 确定要清空数据吗？',
-      message: detailLine + '清空将移除全部课程、打卡、自习、校园跑、金币、装饰与勋章进度（仅保留昵称、学期与食堂菜单设置）。',
+      message: detailLine + '清空将移除全部课程、打卡、作业、记要、备注、自习、校园跑、金币、装饰与勋章进度（仅保留昵称、学期与食堂菜单设置）。',
       cancelText: '再想想',
       confirmText: '继续清空',
       danger: true,
       onConfirm: function () {
         openConfirm({
           title: '🚨 最后确认：真的要清除？',
-          message: '此操作不可撤销，所有课表与成长记录将被永久清空。确认真的要清除吗？',
+          message: '此操作不可撤销，所有课表、事项与成长记录将被永久清空。确认真的要清除吗？',
           cancelText: '取消',
           confirmText: '确认永久清空',
           danger: true,
@@ -2164,13 +2236,871 @@
             viewingWeek = null;
             refreshStudyUI();
             updateBadgeMenuLabel();
+            updateHeaderItemsBadge();
             updateCoinDisplays();
+            if (TT.native && typeof TT.native.cancelItemReminders === 'function') {
+              TT.native.cancelItemReminders();
+            }
             syncNativeRemindersQuietly();
             renderApp({ snapWalker: true });
             if (TT.native) TT.native.haptic('warning');
             showToast('课表小镇数据已清空');
           }
         });
+      }
+    });
+  }
+
+  // ==================== 事项管理（作业 / 记要 / 备注）、记一笔与编辑器 ====================
+  function pad2Num(n) {
+    return n < 10 ? '0' + n : String(n);
+  }
+
+  function formatYmdLocal(d) {
+    return d.getFullYear() + '-' + pad2Num(d.getMonth() + 1) + '-' + pad2Num(d.getDate());
+  }
+
+  function formatHmLocal(d) {
+    return pad2Num(d.getHours()) + ':' + pad2Num(d.getMinutes());
+  }
+
+  function formatFullDateTime(ms) {
+    var d = new Date(ms);
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + formatHmLocal(d);
+  }
+
+  function combineLocalDateTimeMs(dateStr, timeStr) {
+    if (typeof dateStr !== 'string' || typeof timeStr !== 'string') return 0;
+    var dm = dateStr.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    var tm = timeStr.trim().match(/^(\d{1,2}):(\d{1,2})$/);
+    if (!dm || !tm) return 0;
+    var dt = new Date(
+      parseInt(dm[1], 10),
+      parseInt(dm[2], 10) - 1,
+      parseInt(dm[3], 10),
+      parseInt(tm[1], 10),
+      parseInt(tm[2], 10),
+      0,
+      0
+    );
+    return isNaN(dt.getTime()) ? 0 : dt.getTime();
+  }
+
+  function getItemSortOptions(tabName) {
+    if (tabName === 'homework') {
+      return [
+        { key: 'due', label: '截止时间', defaultDir: 'asc' },
+        { key: 'course', label: '按课程', defaultDir: 'asc' },
+        { key: 'stars', label: '重要星数', defaultDir: 'desc' },
+        { key: 'created', label: '创建时间', defaultDir: 'desc' }
+      ];
+    }
+    if (tabName === 'note') {
+      return [
+        { key: 'remind', label: '提醒时间', defaultDir: 'asc' },
+        { key: 'course', label: '按课程', defaultDir: 'asc' },
+        { key: 'stars', label: '重要星数', defaultDir: 'desc' },
+        { key: 'created', label: '创建时间', defaultDir: 'desc' }
+      ];
+    }
+    return [
+      { key: 'remind', label: '提醒时间', defaultDir: 'asc' },
+      { key: 'created', label: '创建时间', defaultDir: 'desc' },
+      { key: 'stars', label: '重要星数', defaultDir: 'desc' }
+    ];
+  }
+
+  function createItemsStarStrip(stars) {
+    if (TT.timetable && typeof TT.timetable.createStarStripEl === 'function') {
+      return TT.timetable.createStarStripEl(stars);
+    }
+    var span = document.createElement('span');
+    span.className = 'task-stars-strip';
+    span.textContent = (stars || 0) + '★';
+    return span;
+  }
+
+  function handleToggleHomeworkDone(hw) {
+    if (!hw || !hw.id || !TT.store) return;
+    var updated = TT.store.toggleHomeworkCompleted(hw.id);
+    if (!updated) return;
+    if (TT.native) TT.native.haptic(updated.completed ? 'success' : 'selection');
+    updateHeaderItemsBadge();
+    syncNativeItemReminders(false);
+    renderApp({ snapWalker: false });
+    if (dom.itemsModal && !dom.itemsModal.hidden) {
+      renderItemsModal();
+    }
+    showToast(
+      updated.completed
+        ? '☑️ 作业已完成并自动隐藏（可在「事项 → 作业」底部查看）'
+        : '↩️ 已恢复为未完成作业，重新常驻「今日」'
+    );
+  }
+
+  function handleQuickTogglePin(kind, item) {
+    if (!item || !item.id || !TT.store) return;
+    var nextPin = !item.pinToToday;
+    var updated = kind === 'note'
+      ? TT.store.updateCourseNote(item.id, { pinToToday: nextPin })
+      : TT.store.updateRemark(item.id, { pinToToday: nextPin });
+    if (!updated) return;
+    if (TT.native) TT.native.haptic('selection');
+    renderApp({ snapWalker: false });
+    if (dom.itemsModal && !dom.itemsModal.hidden) {
+      renderItemsModal();
+    }
+    showToast(nextPin ? '📌 已放于「今日」页面展示' : '已从「今日」移出（仍保留在「事项」中）');
+  }
+
+  function buildCourseGroupHeader(courseName, courseColor, count) {
+    var hdr = document.createElement('div');
+    hdr.className = 'items-course-group-head';
+    var left = document.createElement('span');
+    left.className = 'items-course-group-name';
+    var dot = document.createElement('span');
+    dot.className = 'task-course-dot';
+    dot.style.backgroundColor = courseName ? (courseColor || '#e76f51') : '#9d8a7e';
+    left.appendChild(dot);
+    var txt = document.createElement('span');
+    txt.textContent = courseName || '未关联课程';
+    left.appendChild(txt);
+    var cnt = document.createElement('span');
+    cnt.className = 'count-badge count-badge-inline';
+    cnt.textContent = count + ' 项';
+    hdr.appendChild(left);
+    hdr.appendChild(cnt);
+    return hdr;
+  }
+
+  function buildHomeworkItemCard(hw, nowMs) {
+    var dueMeta = TT.timetable && typeof TT.timetable.formatHomeworkDueMeta === 'function'
+      ? TT.timetable.formatHomeworkDueMeta(hw.dueAt, nowMs)
+      : { status: 'normal', badgeText: '', dueText: '截止 ' + formatFullDateTime(hw.dueAt) };
+
+    var card = document.createElement('div');
+    card.className = 'today-task-card is-homework' +
+      (hw.completed ? ' is-completed' : (dueMeta.status === 'overdue' ? ' is-overdue' : (dueMeta.status === 'urgent' ? ' is-urgent' : '')));
+
+    var checkBtn = document.createElement('button');
+    checkBtn.type = 'button';
+    checkBtn.className = 'hw-check-btn' + (hw.completed ? ' is-checked' : '');
+    checkBtn.setAttribute('role', 'checkbox');
+    checkBtn.setAttribute('aria-checked', hw.completed ? 'true' : 'false');
+    checkBtn.setAttribute('aria-label', (hw.completed ? '恢复未完成：' : '标记完成：') + hw.content);
+
+    var checkBox = document.createElement('span');
+    checkBox.className = 'hw-check-box';
+    checkBox.setAttribute('aria-hidden', 'true');
+    if (hw.completed) checkBox.textContent = '✓';
+    checkBtn.appendChild(checkBox);
+
+    checkBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      handleToggleHomeworkDone(hw);
+    });
+
+    var body = document.createElement('div');
+    body.className = 'today-task-body';
+
+    var metaRow = document.createElement('div');
+    metaRow.className = 'today-task-meta';
+
+    if (hw.courseName) {
+      var cPill = document.createElement('span');
+      cPill.className = 'task-course-pill';
+      var dot = document.createElement('span');
+      dot.className = 'task-course-dot';
+      dot.style.backgroundColor = hw.courseColor || '#e76f51';
+      cPill.appendChild(dot);
+      var cTxt = document.createElement('span');
+      cTxt.textContent = hw.courseName;
+      cPill.appendChild(cTxt);
+      metaRow.appendChild(cPill);
+    }
+
+    metaRow.appendChild(createItemsStarStrip(hw.stars));
+
+    var contentEl = document.createElement('div');
+    contentEl.className = 'today-task-content';
+    contentEl.textContent = hw.content;
+
+    var footRow = document.createElement('div');
+    footRow.className = 'today-task-foot';
+
+    var dueTxt = document.createElement('span');
+    dueTxt.className = 'task-time-text';
+    dueTxt.textContent = dueMeta.dueText;
+    footRow.appendChild(dueTxt);
+
+    if (hw.completed) {
+      var donePill = document.createElement('span');
+      donePill.className = 'task-status-pill is-done';
+      donePill.textContent = hw.completedAt ? ('已完成 · ' + formatFullDateTime(hw.completedAt)) : '已完成';
+      footRow.appendChild(donePill);
+    } else {
+      var statusPill = document.createElement('span');
+      statusPill.className = 'task-status-pill is-' + dueMeta.status;
+      statusPill.textContent = dueMeta.badgeText;
+      footRow.appendChild(statusPill);
+    }
+
+    body.appendChild(metaRow);
+    body.appendChild(contentEl);
+    body.appendChild(footRow);
+
+    card.appendChild(checkBtn);
+    card.appendChild(body);
+    card.addEventListener('click', function (ev) {
+      if (ev.target && ev.target.closest && ev.target.closest('button')) return;
+      openItemEditorModal({ kind: 'homework', item: hw });
+    });
+    return card;
+  }
+
+  function buildNoteOrRemarkCard(kind, item, nowMs) {
+    var isNote = kind === 'note';
+    var card = document.createElement('div');
+    card.className = 'today-task-card ' + (isNote ? 'is-note' : 'is-remark');
+
+    var bar = document.createElement('span');
+    bar.className = 'today-task-accent' + (isNote ? '' : ' is-remark-accent');
+    if (isNote) bar.style.backgroundColor = item.courseColor || '#5fa8d3';
+
+    var body = document.createElement('div');
+    body.className = 'today-task-body';
+
+    var metaRow = document.createElement('div');
+    metaRow.className = 'today-task-meta';
+
+    if (isNote && item.courseName) {
+      var cPill = document.createElement('span');
+      cPill.className = 'task-course-pill';
+      var dot = document.createElement('span');
+      dot.className = 'task-course-dot';
+      dot.style.backgroundColor = item.courseColor || '#5fa8d3';
+      cPill.appendChild(dot);
+      var cTxt = document.createElement('span');
+      cTxt.textContent = item.courseName;
+      cPill.appendChild(cTxt);
+      metaRow.appendChild(cPill);
+    }
+
+    metaRow.appendChild(createItemsStarStrip(item.stars));
+
+    var pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = 'task-pin-toggle' + (item.pinToToday ? ' is-pinned' : '');
+    pinBtn.textContent = item.pinToToday ? '📌 今日' : '仅事项';
+    pinBtn.setAttribute('aria-label', item.pinToToday ? '取消放于今日' : '放于今日展示');
+    pinBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      handleQuickTogglePin(kind, item);
+    });
+    metaRow.appendChild(pinBtn);
+
+    var contentEl = document.createElement('div');
+    contentEl.className = 'today-task-content';
+    contentEl.textContent = item.content;
+
+    var footRow = document.createElement('div');
+    footRow.className = 'today-task-foot';
+
+    if (item.remindEnabled && Array.isArray(item.reminders) && item.reminders.length > 0) {
+      var primaryTs = TT.store.getPrimaryReminderTime(item, nowMs);
+      var remPill = document.createElement('span');
+      remPill.className = 'task-remind-pill' + (primaryTs <= nowMs ? ' is-past' : '');
+      remPill.textContent = '🔔 ' + formatFullDateTime(primaryTs) + (item.reminders.length > 1 ? ' (共' + item.reminders.length + '次)' : '');
+      footRow.appendChild(remPill);
+    } else {
+      var noRem = document.createElement('span');
+      noRem.className = 'task-time-text';
+      noRem.textContent = '无提醒 · 建于 ' + formatFullDateTime(item.createdAt);
+      footRow.appendChild(noRem);
+    }
+
+    body.appendChild(metaRow);
+    body.appendChild(contentEl);
+    body.appendChild(footRow);
+
+    card.appendChild(bar);
+    card.appendChild(body);
+    card.addEventListener('click', function (ev) {
+      if (ev.target && ev.target.closest && ev.target.closest('button')) return;
+      openItemEditorModal({ kind: kind, item: item });
+    });
+    return card;
+  }
+
+  function renderItemsModal() {
+    if (!dom.itemsModal || !TT.store) return;
+    var nowMs = getEffectiveNow().getTime();
+    var activeTerm = TT.store.getActiveTerm ? TT.store.getActiveTerm() : null;
+    var allHomeworks = TT.store.getHomeworks();
+    var allNotes = TT.store.getCourseNotes();
+    var allRemarks = TT.store.getRemarks();
+
+    var activeHomeworks = [];
+    var completedHomeworks = [];
+    for (var i = 0; i < allHomeworks.length; i++) {
+      if (allHomeworks[i].completed) completedHomeworks.push(allHomeworks[i]);
+      else activeHomeworks.push(allHomeworks[i]);
+    }
+
+    var tabIndex = activeItemsTab === 'note' ? 1 : (activeItemsTab === 'remark' ? 2 : 0);
+    if (dom.itemsTabs) {
+      dom.itemsTabs.setAttribute('data-active-index', String(tabIndex));
+    }
+    if (dom.itemsTabBtns) {
+      for (var t = 0; t < dom.itemsTabBtns.length; t++) {
+        var btn = dom.itemsTabBtns[t];
+        var key = btn.getAttribute('data-items-tab');
+        var isAct = key === activeItemsTab;
+        btn.classList.toggle('is-active', isAct);
+        btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        if (key === 'homework') btn.textContent = '作业 (' + activeHomeworks.length + ')';
+        else if (key === 'note') btn.textContent = '记要 (' + allNotes.length + ')';
+        else if (key === 'remark') btn.textContent = '备注 (' + allRemarks.length + ')';
+      }
+    }
+
+    if (dom.itemsTermPill) {
+      dom.itemsTermPill.textContent = activeItemsTab === 'remark'
+        ? '跨学期全局'
+        : ((activeTerm && activeTerm.label) || '当前学期');
+    }
+
+    if (dom.itemsScopeNote) {
+      if (activeItemsTab === 'homework') {
+        dom.itemsScopeNote.textContent = '当前学期作业 · 未完成项常驻「今日」，截止前 24h 及超时自动提醒';
+      } else if (activeItemsTab === 'note') {
+        dom.itemsScopeNote.textContent = '当前学期课程记要 · 支持多提醒时间，点击「📌 今日 / 仅事项」快速切换';
+      } else {
+        dom.itemsScopeNote.textContent = '与课程无关的重要通知 · 跨学期全局保存，无提醒项排在末尾按星数与时间排序';
+      }
+    }
+
+    if (dom.btnItemsCreate) {
+      dom.btnItemsCreate.textContent = activeItemsTab === 'homework'
+        ? '+ 新建作业'
+        : (activeItemsTab === 'note' ? '+ 新建记要' : '+ 新建备注');
+    }
+
+    // 渲染排序栏
+    var curSort = itemsSortState[activeItemsTab] || { key: 'due', dir: 'asc' };
+    var sortOpts = getItemSortOptions(activeItemsTab);
+    if (dom.itemsSortBar) {
+      dom.itemsSortBar.textContent = '';
+      for (var s = 0; s < sortOpts.length; s++) {
+        (function (opt) {
+          var isSel = curSort.key === opt.key;
+          var sBtn = document.createElement('button');
+          sBtn.type = 'button';
+          sBtn.className = 'items-sort-btn' + (isSel ? ' is-active' : '');
+          var arrow = isSel ? (curSort.dir === 'asc' ? ' ↑' : ' ↓') : '';
+          sBtn.textContent = opt.label + arrow;
+          sBtn.addEventListener('click', function () {
+            if (TT.native) TT.native.haptic('selection');
+            if (curSort.key === opt.key) {
+              curSort.dir = curSort.dir === 'asc' ? 'desc' : 'asc';
+            } else {
+              curSort.key = opt.key;
+              curSort.dir = opt.defaultDir;
+            }
+            itemsSortState[activeItemsTab] = curSort;
+            renderItemsModal();
+          });
+          dom.itemsSortBar.appendChild(sBtn);
+        })(sortOpts[s]);
+      }
+    }
+
+    // 渲染列表内容
+    if (dom.itemsListWrap) {
+      dom.itemsListWrap.textContent = '';
+      var items = [];
+      if (activeItemsTab === 'homework') {
+        items = TT.store.sortHomeworks(activeHomeworks, curSort.key, curSort.dir);
+      } else if (activeItemsTab === 'note') {
+        items = TT.store.sortCourseNotes(allNotes, curSort.key, curSort.dir, nowMs);
+      } else {
+        items = TT.store.sortRemarks(allRemarks, curSort.key, curSort.dir, nowMs);
+      }
+
+      if (items.length === 0) {
+        var emptyEl = document.createElement('div');
+        emptyEl.className = 'items-empty-state';
+        if (activeItemsTab === 'homework') {
+          emptyEl.textContent = completedHomeworks.length > 0
+            ? '🎉 当前学期的作业已全部完成！可在下方「已完成作业」中查看。'
+            : '暂无待完成作业，可在「今日」课程旁点「记一笔」或点击左下角新建作业。';
+        } else if (activeItemsTab === 'note') {
+          emptyEl.textContent = '暂无课程记要，可在「今日」课程旁点「记一笔」或点击左下角新建记要。';
+        } else {
+          emptyEl.textContent = '暂无重要备注，可在「今日」顶部点「备注」或点击左下角新建备注。';
+        }
+        dom.itemsListWrap.appendChild(emptyEl);
+      } else if (curSort.key === 'course' && (activeItemsTab === 'homework' || activeItemsTab === 'note')) {
+        // 按课程分类渲染分组标题
+        var groups = [];
+        var groupMap = Object.create(null);
+        for (var g = 0; g < items.length; g++) {
+          var it = items[g];
+          var gKey = (it.courseName || '').trim();
+          if (!groupMap[gKey]) {
+            groupMap[gKey] = { name: gKey, color: it.courseColor, list: [] };
+            groups.push(groupMap[gKey]);
+          }
+          groupMap[gKey].list.push(it);
+        }
+        for (var gi = 0; gi < groups.length; gi++) {
+          var grp = groups[gi];
+          dom.itemsListWrap.appendChild(buildCourseGroupHeader(grp.name, grp.color, grp.list.length));
+          for (var gj = 0; gj < grp.list.length; gj++) {
+            dom.itemsListWrap.appendChild(
+              activeItemsTab === 'homework'
+                ? buildHomeworkItemCard(grp.list[gj], nowMs)
+                : buildNoteOrRemarkCard('note', grp.list[gj], nowMs)
+            );
+          }
+        }
+      } else {
+        for (var m = 0; m < items.length; m++) {
+          if (activeItemsTab === 'homework') {
+            dom.itemsListWrap.appendChild(buildHomeworkItemCard(items[m], nowMs));
+          } else {
+            dom.itemsListWrap.appendChild(buildNoteOrRemarkCard(activeItemsTab, items[m], nowMs));
+          }
+        }
+      }
+    }
+
+    // 作业底部可折叠「已完成」区
+    if (dom.itemsCompletedSection) {
+      if (activeItemsTab === 'homework' && completedHomeworks.length > 0) {
+        completedHomeworks.sort(function (a, b) { return (b.completedAt || 0) - (a.completedAt || 0); });
+        dom.itemsCompletedSection.hidden = false;
+        dom.itemsCompletedLabel.textContent = '已完成作业 (' + completedHomeworks.length + ')';
+        dom.itemsCompletedArrow.textContent = showCompletedHomeworks ? '▾' : '▸';
+        dom.itemsCompletedToggle.setAttribute('aria-expanded', showCompletedHomeworks ? 'true' : 'false');
+        dom.itemsCompletedList.hidden = !showCompletedHomeworks;
+        dom.itemsCompletedList.textContent = '';
+        if (showCompletedHomeworks) {
+          for (var c = 0; c < completedHomeworks.length; c++) {
+            dom.itemsCompletedList.appendChild(buildHomeworkItemCard(completedHomeworks[c], nowMs));
+          }
+        }
+      } else {
+        dom.itemsCompletedSection.hidden = true;
+      }
+    }
+  }
+
+  function openItemsModal(initialTab) {
+    closeMoreMenu();
+    rememberModalTrigger();
+    if (initialTab === 'homework' || initialTab === 'note' || initialTab === 'remark') {
+      activeItemsTab = initialTab;
+    }
+    renderItemsModal();
+    dom.itemsModal.hidden = false;
+    pushOpenModal(dom.itemsModal);
+  }
+
+  function closeItemsModal() {
+    if (dom.itemsModal) dom.itemsModal.hidden = true;
+    popOpenModal(dom.itemsModal);
+    restoreFocusIfNoModal();
+  }
+
+  function openQuickNoteModal(course) {
+    closeMoreMenu();
+    rememberModalTrigger();
+    quickNoteCourse = course
+      ? { name: (course.name || '').trim(), color: course.color || '#e76f51' }
+      : null;
+    if (dom.quickNoteCoursePill) {
+      dom.quickNoteCoursePill.textContent = quickNoteCourse && quickNoteCourse.name ? quickNoteCourse.name : '当前课程';
+    }
+    dom.quickNoteModal.hidden = false;
+    pushOpenModal(dom.quickNoteModal);
+  }
+
+  function closeQuickNoteModal() {
+    if (dom.quickNoteModal) dom.quickNoteModal.hidden = true;
+    popOpenModal(dom.quickNoteModal);
+    restoreFocusIfNoModal();
+  }
+
+  function showItemEditorError(msg) {
+    if (!dom.itemEditorError) return;
+    if (!msg) {
+      dom.itemEditorError.hidden = true;
+      dom.itemEditorError.textContent = '';
+      return;
+    }
+    dom.itemEditorError.textContent = msg;
+    dom.itemEditorError.hidden = false;
+  }
+
+  function renderEditorStars() {
+    if (!dom.itemStarsPicker) return;
+    dom.itemStarsPicker.textContent = '';
+    var ns = 'http://www.w3.org/2000/svg';
+    var cur = itemEditorState.stars || 0;
+    for (var s = 1; s <= 6; s++) {
+      (function (starVal) {
+        var filled = starVal <= cur;
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'star-pick-btn' + (filled ? ' is-filled' : '');
+        btn.setAttribute('role', 'radio');
+        btn.setAttribute('aria-checked', cur === starVal ? 'true' : 'false');
+        btn.setAttribute('aria-label', starVal + ' 颗星重要级');
+
+        var svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('width', '26');
+        svg.setAttribute('height', '26');
+        svg.setAttribute('class', 'star-pick-svg');
+        svg.setAttribute('aria-hidden', 'true');
+        var path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', 'M12 2.2l2.92 5.92 6.53.95-4.73 4.61 1.12 6.5L12 17.1l-5.84 3.08 1.12-6.5L2.55 9.07l6.53-.95L12 2.2z');
+        svg.appendChild(path);
+        btn.appendChild(svg);
+
+        btn.addEventListener('click', function () {
+          if (TT.native) TT.native.haptic('selection');
+          itemEditorState.stars = itemEditorState.stars === starVal ? 0 : starVal;
+          renderEditorStars();
+        });
+        dom.itemStarsPicker.appendChild(btn);
+      })(s);
+    }
+    if (dom.itemStarsLabel) {
+      dom.itemStarsLabel.textContent = cur === 0 ? '0 颗星（默认）' : (cur + ' 颗星');
+    }
+  }
+
+  function updateEditorDueUI() {
+    if (dom.itemDueDateDisplay) dom.itemDueDateDisplay.textContent = itemEditorState.dueDate || '请选择日期';
+    if (dom.itemDueTimeDisplay) dom.itemDueTimeDisplay.textContent = itemEditorState.dueTime || '23:59';
+    if (!dom.itemDueHint) return;
+    var dueMs = combineLocalDateTimeMs(itemEditorState.dueDate, itemEditorState.dueTime);
+    if (!dueMs) {
+      dom.itemDueHint.textContent = '请选择作业截止日期与时间';
+      dom.itemDueHint.className = 'item-due-hint';
+      return;
+    }
+    var nowMs = getEffectiveNow().getTime();
+    var diff = dueMs - nowMs;
+    var DAY_MS = 24 * 60 * 60 * 1000;
+    if (diff <= 0) {
+      dom.itemDueHint.textContent = '⏰ 该时间已过，保存后将标记并提醒「已超时」';
+      dom.itemDueHint.className = 'item-due-hint is-overdue';
+    } else if (diff <= DAY_MS) {
+      var meta24 = TT.timetable.formatHomeworkDueMeta(dueMs, nowMs);
+      dom.itemDueHint.textContent = '🔥 已进入 24 小时内（' + meta24.badgeText + '），保存后将发送通知提醒';
+      dom.itemDueHint.className = 'item-due-hint is-urgent';
+    } else {
+      var metaNorm = TT.timetable.formatHomeworkDueMeta(dueMs, nowMs);
+      dom.itemDueHint.textContent = '🔔 ' + metaNorm.badgeText + ' · 将在截止前 24 小时与超时各提醒一次';
+      dom.itemDueHint.className = 'item-due-hint is-normal';
+    }
+  }
+
+  function renderEditorReminders() {
+    if (!dom.itemRemindBody || !dom.itemRemindersList) return;
+    dom.itemRemindBody.hidden = !itemEditorState.remindEnabled;
+    dom.itemRemindersList.textContent = '';
+
+    var list = itemEditorState.reminders || [];
+    if (list.length === 0) {
+      var hint = document.createElement('div');
+      hint.className = 'item-reminders-empty';
+      hint.textContent = '暂未添加提醒时间，点击下方按钮或快捷胶囊添加（可添加多个）';
+      dom.itemRemindersList.appendChild(hint);
+      return;
+    }
+
+    var nowMs = getEffectiveNow().getTime();
+    for (var i = 0; i < list.length; i++) {
+      (function (idx, ts) {
+        var chip = document.createElement('span');
+        chip.className = 'item-reminder-chip' + (ts <= nowMs ? ' is-past' : '');
+
+        var txt = document.createElement('span');
+        txt.textContent = '🔔 ' + formatFullDateTime(ts) + (ts <= nowMs ? ' (已过)' : '');
+
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'item-reminder-del';
+        del.setAttribute('aria-label', '删除该提醒时间');
+        del.textContent = '×';
+        del.addEventListener('click', function () {
+          if (TT.native) TT.native.haptic('selection');
+          itemEditorState.reminders.splice(idx, 1);
+          renderEditorReminders();
+        });
+
+        chip.appendChild(txt);
+        chip.appendChild(del);
+        dom.itemRemindersList.appendChild(chip);
+      })(i, list[i]);
+    }
+  }
+
+  function addReminderTimestampToEditor(ts) {
+    if (!ts || !isFinite(ts)) return;
+    var minKey = Math.floor(ts / 60000);
+    for (var i = 0; i < itemEditorState.reminders.length; i++) {
+      if (Math.floor(itemEditorState.reminders[i] / 60000) === minKey) {
+        showToast('已存在相同时间的提醒');
+        return;
+      }
+    }
+    if (itemEditorState.reminders.length >= 30) {
+      showToast('单条最多添加 30 个提醒时间');
+      return;
+    }
+    itemEditorState.reminders.push(Math.floor(ts));
+    itemEditorState.reminders.sort(function (a, b) { return a - b; });
+    showItemEditorError('');
+    renderEditorReminders();
+  }
+
+  function updateEditorCourseUI() {
+    if (!dom.itemCourseDisplay || !dom.itemCourseDot) return;
+    if (itemEditorState.courseName) {
+      dom.itemCourseDisplay.textContent = itemEditorState.courseName;
+      dom.itemCourseDot.style.backgroundColor = itemEditorState.courseColor || '#e76f51';
+      dom.itemCourseDot.hidden = false;
+    } else {
+      dom.itemCourseDisplay.textContent = '不关联课程（可点击选择）';
+      dom.itemCourseDot.hidden = true;
+    }
+  }
+
+  function openItemEditorModal(opts) {
+    var o = opts || {};
+    var kind = o.kind === 'note' || o.kind === 'remark' ? o.kind : 'homework';
+    var item = o.item || null;
+    var isEdit = Boolean(item && item.id);
+    var now = getEffectiveNow();
+
+    closeMoreMenu();
+    rememberModalTrigger();
+
+    var defaultDue = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 23, 59, 0, 0);
+    var dueDateObj = item && item.dueAt ? new Date(item.dueAt) : defaultDue;
+
+    var defaultCourseName = '';
+    var defaultCourseColor = '#e76f51';
+    if (kind !== 'remark') {
+      if (item) {
+        defaultCourseName = item.courseName || '';
+        defaultCourseColor = item.courseColor || '#e76f51';
+      } else if (o.course) {
+        defaultCourseName = (o.course.name || '').trim();
+        defaultCourseColor = o.course.color || '#e76f51';
+      } else if (TT.store && typeof TT.store.getUniqueCourses === 'function') {
+        var uniqueCourses = TT.store.getUniqueCourses();
+        if (uniqueCourses.length > 0) {
+          defaultCourseName = uniqueCourses[0].name;
+          defaultCourseColor = uniqueCourses[0].color;
+        }
+      }
+    }
+
+    itemEditorState = {
+      kind: kind,
+      editingId: isEdit ? item.id : null,
+      courseName: defaultCourseName,
+      courseColor: defaultCourseColor,
+      dueDate: formatYmdLocal(dueDateObj),
+      dueTime: formatHmLocal(dueDateObj),
+      remindEnabled: isEdit ? Boolean(item.remindEnabled) : false,
+      reminders: isEdit && Array.isArray(item.reminders) ? item.reminders.slice() : [],
+      stars: isEdit ? (item.stars || 0) : 0,
+      pinToToday: isEdit ? Boolean(item.pinToToday) : (o.defaultPinToToday !== undefined ? Boolean(o.defaultPinToToday) : true)
+    };
+
+    var kindLabel = kind === 'homework' ? '作业' : (kind === 'note' ? '记要' : '备注');
+    dom.itemEditorTitle.textContent = (isEdit ? '编辑' : '新建') + kindLabel;
+    dom.itemContentLabel.textContent = kindLabel + '内容';
+    dom.itemContentInput.value = isEdit ? (item.content || '') : '';
+    if (kind === 'homework') {
+      dom.itemContentInput.placeholder = '例如：完成高数第三章课后习题 1-10，周四上课前提交';
+    } else if (kind === 'note') {
+      dom.itemContentInput.placeholder = '例如：老师强调期中考试范围第 1–4 章，实验需带电脑';
+    } else {
+      dom.itemContentInput.placeholder = '例如：周五下午 3 点交医保回执单、周六四六级准考证打印';
+    }
+
+    dom.itemCourseField.hidden = kind === 'remark';
+    dom.itemDueSection.hidden = kind !== 'homework';
+    dom.itemRemindSection.hidden = kind === 'homework';
+    dom.itemPinSection.hidden = kind === 'homework';
+    dom.itemHwPinNote.hidden = kind !== 'homework';
+    dom.btnItemDelete.hidden = !isEdit;
+
+    dom.itemRemindToggle.checked = itemEditorState.remindEnabled;
+    dom.itemPinToday.checked = itemEditorState.pinToToday;
+
+    updateEditorCourseUI();
+    updateEditorDueUI();
+    renderEditorReminders();
+    renderEditorStars();
+    showItemEditorError('');
+
+    dom.itemEditorModal.hidden = false;
+    pushOpenModal(dom.itemEditorModal);
+
+    // 提前获取通知权限：新建作业时立即请求，确保截止 24h / 超时提醒就绪
+    if (kind === 'homework' && !isEdit && TT.native && TT.native.isNative() && typeof TT.native.ensureNotificationPermission === 'function') {
+      TT.native.ensureNotificationPermission(true);
+    }
+
+    // 桌面端自动聚焦输入框；手机端保留完整表单视野（截止时间 / 提醒 / 6 颗星一目了然），由用户点击再弹软键盘
+    if (!(TT.native && TT.native.isNative())) {
+      dom.itemContentInput.focus();
+    }
+  }
+
+  function closeItemEditorModal() {
+    if (dom.itemEditorModal) dom.itemEditorModal.hidden = true;
+    popOpenModal(dom.itemEditorModal);
+    restoreFocusIfNoModal();
+  }
+
+  function handleSaveItemEditor(ev) {
+    ev.preventDefault();
+    var kind = itemEditorState.kind;
+    var content = dom.itemContentInput.value.trim();
+    if (!content) {
+      showItemEditorError('请填写具体内容');
+      // 桌面端自动聚焦输入框；手机端保留完整表单视野（截止时间 / 提醒 / 6 颗星一目了然），由用户点击再弹软键盘
+    if (!(TT.native && TT.native.isNative())) {
+      dom.itemContentInput.focus();
+    }
+      return;
+    }
+
+    var saved = null;
+    var shouldPromptNotify = false;
+
+    if (kind === 'homework') {
+      var dueMs = combineLocalDateTimeMs(itemEditorState.dueDate, itemEditorState.dueTime);
+      if (!dueMs) {
+        showItemEditorError('请选择有效的截止日期与时间');
+        return;
+      }
+      var hwPayload = {
+        courseName: itemEditorState.courseName,
+        courseColor: itemEditorState.courseColor,
+        content: content,
+        dueAt: dueMs,
+        stars: itemEditorState.stars
+      };
+      saved = itemEditorState.editingId
+        ? TT.store.updateHomework(itemEditorState.editingId, hwPayload)
+        : TT.store.addHomework(hwPayload);
+      shouldPromptNotify = true;
+    } else {
+      var remindOn = Boolean(dom.itemRemindToggle.checked);
+      if (remindOn && itemEditorState.reminders.length === 0) {
+        showItemEditorError('已开启提醒，请至少添加一个提醒时间，或关闭提醒开关');
+        return;
+      }
+      var commonPayload = {
+        content: content,
+        remindEnabled: remindOn,
+        reminders: remindOn ? itemEditorState.reminders.slice() : [],
+        stars: itemEditorState.stars,
+        pinToToday: Boolean(dom.itemPinToday.checked)
+      };
+      if (kind === 'note') {
+        commonPayload.courseName = itemEditorState.courseName;
+        commonPayload.courseColor = itemEditorState.courseColor;
+        saved = itemEditorState.editingId
+          ? TT.store.updateCourseNote(itemEditorState.editingId, commonPayload)
+          : TT.store.addCourseNote(commonPayload);
+      } else {
+        saved = itemEditorState.editingId
+          ? TT.store.updateRemark(itemEditorState.editingId, commonPayload)
+          : TT.store.addRemark(commonPayload);
+      }
+      shouldPromptNotify = remindOn;
+    }
+
+    if (!saved) {
+      showItemEditorError('保存失败，请检查填写内容后重试');
+      return;
+    }
+
+    var wasEdit = Boolean(itemEditorState.editingId);
+    var kindName = kind === 'homework' ? '作业' : (kind === 'note' ? '记要' : '备注');
+    closeItemEditorModal();
+    updateHeaderItemsBadge();
+    renderApp({ snapWalker: false });
+    if (dom.itemsModal && !dom.itemsModal.hidden) {
+      renderItemsModal();
+    }
+    if (TT.native) TT.native.haptic('success');
+
+    if (shouldPromptNotify && TT.native && TT.native.isNative()) {
+      syncNativeItemReminders(true).then(function (res) {
+        if (res && res.reason === 'denied') {
+          showToast('已保存' + kindName + '，但未获得通知权限，请在系统设置开启通知');
+        } else if (kind === 'homework') {
+          var nowMs2 = getEffectiveNow().getTime();
+          if (saved.dueAt <= nowMs2) {
+            showToast('⏰ 作业已保存，该作业已超时！', true);
+          } else if (saved.dueAt - nowMs2 <= 24 * 60 * 60 * 1000) {
+            showToast('🔥 作业已保存并常驻今日（距截止不足 24 小时，已通知提醒）', true);
+          } else {
+            showToast(wasEdit ? '📝 作业已更新，已重新排程提醒' : '📝 作业已保存并常驻「今日」', true);
+          }
+        } else {
+          showToast((wasEdit ? '已更新' : '已保存') + kindName + '并排程 ' + saved.reminders.length + ' 条提醒 🔔', true);
+        }
+      });
+    } else {
+      syncNativeItemReminders(false);
+      if (kind === 'homework') {
+        var nowMs3 = getEffectiveNow().getTime();
+        if (saved.dueAt <= nowMs3) showToast('⏰ 作业已保存（已超时）');
+        else if (saved.dueAt - nowMs3 <= 24 * 60 * 60 * 1000) showToast('🔥 作业已保存（距离截止不足 24 小时）');
+        else showToast(wasEdit ? '📝 作业已更新' : '📝 作业已保存并常驻「今日」');
+      } else {
+        showToast((wasEdit ? '已更新' : '已保存') + kindName + (saved.pinToToday ? '（已放于「今日」）' : ''));
+      }
+    }
+  }
+
+  function handleDeleteItemEditor() {
+    var id = itemEditorState.editingId;
+    var kind = itemEditorState.kind;
+    if (!id) return;
+    var kindName = kind === 'homework' ? '作业' : (kind === 'note' ? '记要' : '备注');
+    openConfirm({
+      title: '删除这条' + kindName + '？',
+      message: '删除后无法恢复，对应未触发的系统提醒也会一并取消。',
+      confirmText: '删除',
+      danger: true,
+      onConfirm: function () {
+        if (kind === 'homework') TT.store.removeHomework(id);
+        else if (kind === 'note') TT.store.removeCourseNote(id);
+        else TT.store.removeRemark(id);
+        closeItemEditorModal();
+        updateHeaderItemsBadge();
+        syncNativeItemReminders(false);
+        renderApp({ snapWalker: false });
+        if (dom.itemsModal && !dom.itemsModal.hidden) {
+          renderItemsModal();
+        }
+        if (TT.native) TT.native.haptic('warning');
+        showToast('已删除' + kindName);
       }
     });
   }
@@ -2827,15 +3757,261 @@
       },
       onCheckin: function (course, isMakeup) {
         handleCheckin(course, isMakeup);
+      },
+      onQuickNote: function (course) {
+        openQuickNoteModal(course);
+      },
+      onAddRemark: function () {
+        openItemEditorModal({ kind: 'remark', defaultPinToToday: true });
+      },
+      onToggleHomework: function (hw) {
+        handleToggleHomeworkDone(hw);
+      },
+      onEditHomework: function (hw) {
+        openItemEditorModal({ kind: 'homework', item: hw });
+      },
+      onEditCourseNote: function (cn) {
+        openItemEditorModal({ kind: 'note', item: cn });
+      },
+      onEditRemark: function (rm) {
+        openItemEditorModal({ kind: 'remark', item: rm });
+      },
+      onOpenItems: function (tab) {
+        openItemsModal(tab || 'homework');
       }
     });
   }
 
   function bindGlobalEvents() {
-    dom.btnAddCourse.addEventListener('click', function () {
-      closeMoreMenu();
-      openCourseModal({ mode: 'add' });
-    });
+    if (dom.btnOpenItems) {
+      dom.btnOpenItems.addEventListener('click', function () {
+        if (TT.native) TT.native.haptic('selection');
+        openItemsModal(activeItemsTab);
+      });
+    }
+
+    // 事项管理弹窗事件（作业 / 记要 / 备注）
+    if (dom.itemsTabBtns) {
+      for (var ib = 0; ib < dom.itemsTabBtns.length; ib++) {
+        dom.itemsTabBtns[ib].addEventListener('click', function () {
+          var nextTab = this.getAttribute('data-items-tab') || 'homework';
+          if (nextTab === activeItemsTab) return;
+          activeItemsTab = nextTab;
+          if (TT.native) TT.native.haptic('selection');
+          renderItemsModal();
+        });
+      }
+    }
+    if (dom.itemsCompletedToggle) {
+      dom.itemsCompletedToggle.addEventListener('click', function () {
+        if (TT.native) TT.native.haptic('selection');
+        showCompletedHomeworks = !showCompletedHomeworks;
+        renderItemsModal();
+      });
+    }
+    if (dom.btnItemsCreate) {
+      dom.btnItemsCreate.addEventListener('click', function () {
+        if (TT.native) TT.native.haptic('selection');
+        openItemEditorModal({
+          kind: activeItemsTab,
+          defaultPinToToday: activeItemsTab === 'homework'
+        });
+      });
+    }
+    if (dom.itemsCloseIcon) dom.itemsCloseIcon.addEventListener('click', closeItemsModal);
+    if (dom.itemsCloseBtn) dom.itemsCloseBtn.addEventListener('click', closeItemsModal);
+    if (dom.itemsModal) {
+      dom.itemsModal.addEventListener('click', function (ev) {
+        if (ev.target === dom.itemsModal) closeItemsModal();
+      });
+    }
+
+    // 今日「记一笔」类型选择弹窗事件
+    if (dom.btnPickHomework) {
+      dom.btnPickHomework.addEventListener('click', function () {
+        var courseRef = quickNoteCourse;
+        closeQuickNoteModal();
+        openItemEditorModal({ kind: 'homework', course: courseRef });
+      });
+    }
+    if (dom.btnPickNote) {
+      dom.btnPickNote.addEventListener('click', function () {
+        var courseRef = quickNoteCourse;
+        closeQuickNoteModal();
+        openItemEditorModal({ kind: 'note', course: courseRef, defaultPinToToday: true });
+      });
+    }
+    if (dom.quickNoteClose) dom.quickNoteClose.addEventListener('click', closeQuickNoteModal);
+    if (dom.quickNoteCancel) dom.quickNoteCancel.addEventListener('click', closeQuickNoteModal);
+    if (dom.quickNoteModal) {
+      dom.quickNoteModal.addEventListener('click', function (ev) {
+        if (ev.target === dom.quickNoteModal) closeQuickNoteModal();
+      });
+    }
+
+    // 作业 / 记要 / 备注 编辑器弹窗事件
+    if (dom.btnItemCoursePicker) {
+      dom.btnItemCoursePicker.addEventListener('click', function () {
+        if (!TT.pickers || typeof TT.pickers.openOptionPicker !== 'function') return;
+        var uniqueCourses = TT.store.getUniqueCourses();
+        var options = [{ value: '', label: '不关联课程', color: '#9d8a7e' }];
+        for (var uc = 0; uc < uniqueCourses.length; uc++) {
+          options.push({
+            value: uniqueCourses[uc].name,
+            label: uniqueCourses[uc].name,
+            color: uniqueCourses[uc].color
+          });
+        }
+        TT.pickers.openOptionPicker({
+          title: '📚 选择关联课程',
+          options: options,
+          selectedValue: itemEditorState.courseName || '',
+          columns: options.length <= 4 ? 2 : 2,
+          onSelect: function (val, picked) {
+            itemEditorState.courseName = String(val || '');
+            itemEditorState.courseColor = (picked && picked.color) || '#e76f51';
+            updateEditorCourseUI();
+          }
+        });
+      });
+    }
+
+    if (dom.itemDueChips) {
+      for (var dc = 0; dc < dom.itemDueChips.length; dc++) {
+        dom.itemDueChips[dc].addEventListener('click', function () {
+          if (TT.native) TT.native.haptic('selection');
+          var preset = this.getAttribute('data-due-preset');
+          var base = getEffectiveNow();
+          var target;
+          if (preset === 'tonight') {
+            target = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 22, 0, 0, 0);
+          } else if (preset === 'tomorrow') {
+            target = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1, 23, 59, 0, 0);
+          } else if (preset === 'day2') {
+            target = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 2, 23, 59, 0, 0);
+          } else {
+            target = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 3, 23, 59, 0, 0);
+          }
+          itemEditorState.dueDate = formatYmdLocal(target);
+          itemEditorState.dueTime = formatHmLocal(target);
+          updateEditorDueUI();
+        });
+      }
+    }
+
+    if (dom.btnItemDueDate) {
+      dom.btnItemDueDate.addEventListener('click', function () {
+        if (!TT.pickers) return;
+        TT.pickers.openDatePicker({
+          title: '📅 选择截止日期',
+          value: itemEditorState.dueDate,
+          onSelect: function (dateStr) {
+            itemEditorState.dueDate = dateStr;
+            updateEditorDueUI();
+          }
+        });
+      });
+    }
+
+    if (dom.btnItemDueTime) {
+      dom.btnItemDueTime.addEventListener('click', function () {
+        if (!TT.pickers) return;
+        TT.pickers.openTimePicker({
+          title: '⏰ 选择截止时刻',
+          value: itemEditorState.dueTime,
+          fullDay: true,
+          presets: ['08:00', '12:00', '18:00', '21:00', '22:00', '23:59'],
+          onSelect: function (timeStr) {
+            itemEditorState.dueTime = timeStr;
+            updateEditorDueUI();
+          }
+        });
+      });
+    }
+
+    if (dom.itemRemindToggle) {
+      dom.itemRemindToggle.addEventListener('change', function () {
+        itemEditorState.remindEnabled = Boolean(dom.itemRemindToggle.checked);
+        showItemEditorError('');
+        renderEditorReminders();
+        if (itemEditorState.remindEnabled && TT.native && TT.native.isNative() && typeof TT.native.ensureNotificationPermission === 'function') {
+          TT.native.ensureNotificationPermission(true).then(function (ok) {
+            if (!ok) {
+              showToast('未获得通知权限，请在系统设置中允许「课表小镇」发送通知');
+            }
+          });
+        }
+      });
+    }
+
+    if (dom.itemRemChips) {
+      for (var rmc = 0; rmc < dom.itemRemChips.length; rmc++) {
+        dom.itemRemChips[rmc].addEventListener('click', function () {
+          if (TT.native) TT.native.haptic('selection');
+          var preset = this.getAttribute('data-rem-preset');
+          var base = getEffectiveNow();
+          var target;
+          if (preset === '1h') {
+            target = new Date(base.getTime() + 60 * 60 * 1000);
+            target.setSeconds(0, 0);
+          } else if (preset === 'tonight') {
+            target = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 20, 0, 0, 0);
+            if (target.getTime() <= base.getTime() + 60000) {
+              target = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1, 20, 0, 0, 0);
+            }
+          } else {
+            target = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1, 8, 30, 0, 0);
+          }
+          addReminderTimestampToEditor(target.getTime());
+        });
+      }
+    }
+
+    if (dom.btnAddReminderTime) {
+      dom.btnAddReminderTime.addEventListener('click', function () {
+        if (!TT.pickers) return;
+        var base = getEffectiveNow();
+        var defaultDate = formatYmdLocal(base);
+        var defaultTime = formatHmLocal(new Date(base.getTime() + 60 * 60 * 1000));
+        TT.pickers.openDatePicker({
+          title: '📅 选择提醒日期 (1/2)',
+          value: defaultDate,
+          confirmText: '下一步：选时间',
+          onSelect: function (dateStr) {
+            TT.pickers.openTimePicker({
+              title: '⏰ 选择提醒时间 (2/2)',
+              value: defaultTime,
+              fullDay: true,
+              presets: ['08:00', '09:00', '12:00', '14:00', '18:00', '20:00', '22:00'],
+              confirmText: '添加提醒',
+              onSelect: function (timeStr) {
+                var ts = combineLocalDateTimeMs(dateStr, timeStr);
+                if (ts) addReminderTimestampToEditor(ts);
+              }
+            });
+          }
+        });
+      });
+    }
+
+    if (dom.itemEditorForm) {
+      dom.itemEditorForm.addEventListener('submit', handleSaveItemEditor);
+    }
+    if (dom.itemContentInput) {
+      dom.itemContentInput.addEventListener('input', function () {
+        if (dom.itemContentInput.value.trim()) showItemEditorError('');
+      });
+    }
+    if (dom.btnItemDelete) {
+      dom.btnItemDelete.addEventListener('click', handleDeleteItemEditor);
+    }
+    if (dom.itemEditorClose) dom.itemEditorClose.addEventListener('click', closeItemEditorModal);
+    if (dom.itemEditorCancel) dom.itemEditorCancel.addEventListener('click', closeItemEditorModal);
+    if (dom.itemEditorModal) {
+      dom.itemEditorModal.addEventListener('click', function (ev) {
+        if (ev.target === dom.itemEditorModal) closeItemEditorModal();
+      });
+    }
 
     dom.btnMoreMenu.addEventListener('click', function (ev) {
       ev.stopPropagation();
@@ -3145,6 +4321,7 @@
           viewingWeek = null;
         }
         updateBadgeMenuLabel();
+        updateHeaderItemsBadge();
         syncNativeRemindersQuietly();
         renderApp({ snapWalker: true });
 
@@ -3529,9 +4706,11 @@
       if (ev.key && ev.key !== TT.store.STORAGE_KEY) return;
       TT.store.load();
       updateBadgeMenuLabel();
+      updateHeaderItemsBadge();
       updateCoinDisplays();
       refreshStudyUI();
       renderApp({ snapWalker: true });
+      if (dom.itemsModal && !dom.itemsModal.hidden) renderItemsModal();
     });
 
     document.addEventListener('visibilitychange', function () {
@@ -3539,11 +4718,15 @@
         stopTownLoop();
       } else {
         refreshStudyUI();
+        updateHeaderItemsBadge();
+        syncNativeItemReminders(false);
         if (currentView === 'town' && activeTownCanvas) {
           refreshTimeStatus({ snap: false });
           startTownLoop();
         } else if ((currentView === 'today' || currentView === 'week') && !getTopOpenModal()) {
           renderApp({ snapWalker: false });
+        } else if (dom.itemsModal && !dom.itemsModal.hidden && (!dom.itemEditorModal || dom.itemEditorModal.hidden)) {
+          renderItemsModal();
         }
       }
     });
@@ -3618,7 +4801,8 @@
 
   function init() {
     dom.mainContent = document.getElementById('main-content');
-    dom.btnAddCourse = document.getElementById('btn-add-course');
+    dom.btnOpenItems = document.getElementById('btn-open-items');
+    dom.headerItemsBadge = document.getElementById('header-items-badge');
     dom.btnMoreMenu = document.getElementById('btn-more-menu');
     dom.moreMenu = document.getElementById('more-menu');
     dom.moreMenuWrap = dom.btnMoreMenu.parentNode;
@@ -3822,6 +5006,61 @@
     dom.confirmClose = document.getElementById('confirm-close');
     dom.toast = document.getElementById('toast');
 
+    dom.itemsModal = document.getElementById('items-modal');
+    dom.itemsTermPill = document.getElementById('items-term-pill');
+    dom.itemsTabs = document.getElementById('items-tabs');
+    dom.itemsTabBtns = document.querySelectorAll('.items-tab-btn');
+    dom.itemsSortBar = document.getElementById('items-sort-bar');
+    dom.itemsScopeNote = document.getElementById('items-scope-note');
+    dom.itemsListWrap = document.getElementById('items-list-wrap');
+    dom.itemsCompletedSection = document.getElementById('items-completed-section');
+    dom.itemsCompletedToggle = document.getElementById('items-completed-toggle');
+    dom.itemsCompletedArrow = document.getElementById('items-completed-arrow');
+    dom.itemsCompletedLabel = document.getElementById('items-completed-label');
+    dom.itemsCompletedList = document.getElementById('items-completed-list');
+    dom.btnItemsCreate = document.getElementById('btn-items-create');
+    dom.itemsCloseIcon = document.getElementById('items-modal-close');
+    dom.itemsCloseBtn = document.getElementById('items-btn-close');
+
+    dom.quickNoteModal = document.getElementById('quick-note-modal');
+    dom.quickNoteCoursePill = document.getElementById('quick-note-course-pill');
+    dom.btnPickHomework = document.getElementById('btn-pick-homework');
+    dom.btnPickNote = document.getElementById('btn-pick-note');
+    dom.quickNoteClose = document.getElementById('quick-note-close');
+    dom.quickNoteCancel = document.getElementById('quick-note-cancel');
+
+    dom.itemEditorModal = document.getElementById('item-editor-modal');
+    dom.itemEditorTitle = document.getElementById('item-editor-title');
+    dom.itemEditorForm = document.getElementById('item-editor-form');
+    dom.itemCourseField = document.getElementById('item-course-field');
+    dom.btnItemCoursePicker = document.getElementById('btn-item-course-picker');
+    dom.itemCourseDot = document.getElementById('item-course-dot');
+    dom.itemCourseDisplay = document.getElementById('item-course-display');
+    dom.itemContentLabel = document.getElementById('item-content-label');
+    dom.itemContentInput = document.getElementById('item-content-input');
+    dom.itemDueSection = document.getElementById('item-due-section');
+    dom.itemDueChips = document.querySelectorAll('.item-due-chip');
+    dom.btnItemDueDate = document.getElementById('btn-item-due-date');
+    dom.itemDueDateDisplay = document.getElementById('item-due-date-display');
+    dom.btnItemDueTime = document.getElementById('btn-item-due-time');
+    dom.itemDueTimeDisplay = document.getElementById('item-due-time-display');
+    dom.itemDueHint = document.getElementById('item-due-hint');
+    dom.itemRemindSection = document.getElementById('item-remind-section');
+    dom.itemRemindToggle = document.getElementById('item-remind-toggle');
+    dom.itemRemindBody = document.getElementById('item-remind-body');
+    dom.itemRemChips = document.querySelectorAll('.item-rem-chip');
+    dom.itemRemindersList = document.getElementById('item-reminders-list');
+    dom.btnAddReminderTime = document.getElementById('btn-add-reminder-time');
+    dom.itemStarsLabel = document.getElementById('item-stars-label');
+    dom.itemStarsPicker = document.getElementById('item-stars-picker');
+    dom.itemPinSection = document.getElementById('item-pin-section');
+    dom.itemPinToday = document.getElementById('item-pin-today');
+    dom.itemHwPinNote = document.getElementById('item-hw-pin-note');
+    dom.itemEditorError = document.getElementById('item-editor-error');
+    dom.btnItemDelete = document.getElementById('btn-item-delete');
+    dom.itemEditorClose = document.getElementById('item-editor-close');
+    dom.itemEditorCancel = document.getElementById('item-editor-cancel');
+
     // 系统状态栏明暗联动
     if (TT.native && typeof TT.native.syncStatusBar === 'function' && typeof window.matchMedia === 'function') {
       var darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -3843,6 +5082,7 @@
       initReducedMotionWatcher();
       walkerCtrl = TT.walker.createController();
       updateBadgeMenuLabel();
+      updateHeaderItemsBadge();
       updateRemindersMenuLabel();
       syncViewTabsUI(currentView);
 
@@ -3875,6 +5115,24 @@
       bindGlobalEvents();
       renderApp({ snapWalker: true });
       syncNativeRemindersQuietly();
+
+      if (TT.native && typeof TT.native.registerNotificationTap === 'function') {
+        TT.native.registerNotificationTap(function (extra) {
+          if (!extra || !extra.kind) return;
+          if (extra.termId && TT.store && typeof TT.store.getActiveTerm === 'function') {
+            var curT = TT.store.getActiveTerm();
+            if (curT && curT.id !== extra.termId && typeof TT.store.switchTerm === 'function') {
+              TT.store.switchTerm(extra.termId);
+              viewingWeek = null;
+              updateHeaderItemsBadge();
+              renderApp({ snapWalker: true });
+            }
+          }
+          if (extra.kind === 'homework' || extra.kind === 'note' || extra.kind === 'remark') {
+            openItemsModal(extra.kind);
+          }
+        });
+      }
 
       if (autoHandover && autoHandover.switched && autoHandover.toTerm) {
         var handMsg = autoHandover.reason === 'upcoming_after_end' && autoHandover.fromTerm
@@ -3914,6 +5172,7 @@
             viewingWeek = null;
             renderApp({ snapWalker: false });
           }
+          syncNativeItemReminders(false);
         }
       }, 30000);
     }

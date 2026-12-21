@@ -2,7 +2,7 @@
   'use strict';
 
   var STORAGE_KEY = 'ttown.v1';
-  var SCHEMA_VERSION = 7;
+  var SCHEMA_VERSION = 8;
   var MAX_COINS = 99999;
   var storageAvailable = true;
   var storageErrorHandler = null;
@@ -425,7 +425,9 @@
       periods: periods,
       courses: courses,
       checkins: sanitizeDateCourseMap(r.checkins),
-      makeupCheckins: sanitizeDateCourseMap(r.makeupCheckins)
+      makeupCheckins: sanitizeDateCourseMap(r.makeupCheckins),
+      homeworks: sanitizeHomeworks(r.homeworks),
+      courseNotes: sanitizeCourseNotes(r.courseNotes)
     };
   }
 
@@ -449,6 +451,8 @@
       courses: courses.map(cloneCourse),
       checkins: cloneDateCourseMap(t.checkins),
       makeupCheckins: cloneDateCourseMap(t.makeupCheckins),
+      homeworks: (Array.isArray(t.homeworks) ? t.homeworks : []).map(cloneHomework),
+      courseNotes: (Array.isArray(t.courseNotes) ? t.courseNotes : []).map(cloneCourseNote),
       courseCount: uniqueCount,
       slotCount: courses.length
     };
@@ -494,7 +498,9 @@
         periods: state.periods,
         courses: state.courses,
         checkins: state.checkins,
-        makeupCheckins: state.makeupCheckins
+        makeupCheckins: state.makeupCheckins,
+        homeworks: state.homeworks,
+        courseNotes: state.courseNotes
       });
       state.terms = [bootTerm];
       state.activeTermId = bootTerm.id;
@@ -507,6 +513,8 @@
     active.courses = Array.isArray(state.courses) ? state.courses : [];
     active.checkins = state.checkins && typeof state.checkins === 'object' ? state.checkins : {};
     active.makeupCheckins = state.makeupCheckins && typeof state.makeupCheckins === 'object' ? state.makeupCheckins : {};
+    active.homeworks = Array.isArray(state.homeworks) ? state.homeworks : [];
+    active.courseNotes = Array.isArray(state.courseNotes) ? state.courseNotes : [];
     sortTermsInPlace(state.terms);
   }
 
@@ -519,6 +527,8 @@
     state.courses = active.courses.map(cloneCourse);
     state.checkins = cloneDateCourseMap(active.checkins);
     state.makeupCheckins = cloneDateCourseMap(active.makeupCheckins);
+    state.homeworks = (Array.isArray(active.homeworks) ? active.homeworks : []).map(cloneHomework);
+    state.courseNotes = (Array.isArray(active.courseNotes) ? active.courseNotes : []).map(cloneCourseNote);
   }
 
   function createEmptyState() {
@@ -532,7 +542,9 @@
       periods: clonePeriods(defaultPeriods),
       courses: [],
       checkins: {},
-      makeupCheckins: {}
+      makeupCheckins: {},
+      homeworks: [],
+      courseNotes: []
     };
     return {
       schemaVersion: SCHEMA_VERSION,
@@ -542,6 +554,9 @@
       courses: [],
       checkins: {},
       makeupCheckins: {},
+      homeworks: [],
+      courseNotes: [],
+      remarks: [],
       activeTermId: initTerm.id,
       lastAutoTermId: '',
       terms: [initTerm],
@@ -622,6 +637,197 @@
 
   var MAX_STUDY_SESSION_MS = 24 * 60 * 60 * 1000;
   var MIN_VALID_EPOCH_MS = 1577836800000; // 2020-01-01T00:00:00Z
+  var MAX_VALID_EPOCH_MS = 4102444800000; // 2100-01-01T00:00:00Z
+
+  function generateHomeworkId() {
+    return 'hw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function generateCourseNoteId() {
+    return 'cn_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function generateRemarkId() {
+    return 'rm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function sanitizeStars(val) {
+    var n = parseInt(val, 10);
+    if (isNaN(n)) return 0;
+    return Math.max(0, Math.min(6, n));
+  }
+
+  function sanitizeEpochMs(val, fallback) {
+    var n = Number(val);
+    if (!isFinite(n) || n < MIN_VALID_EPOCH_MS || n > MAX_VALID_EPOCH_MS) {
+      return fallback !== undefined ? fallback : 0;
+    }
+    return Math.floor(n);
+  }
+
+  function sanitizeReminderList(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < rawList.length; i++) {
+      var ts = sanitizeEpochMs(rawList[i], 0);
+      if (!ts) continue;
+      // 同一分钟去重，避免重复添加相同提醒
+      var minuteKey = String(Math.floor(ts / 60000));
+      if (seen[minuteKey]) continue;
+      seen[minuteKey] = true;
+      out.push(ts);
+    }
+    out.sort(function (a, b) { return a - b; });
+    return out.slice(0, 30);
+  }
+
+  function sanitizeCourseColor(raw) {
+    return typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : PRESET_COLORS[0].value;
+  }
+
+  function sanitizeHomework(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var content = typeof raw.content === 'string' ? raw.content.trim().slice(0, 300) : '';
+    if (!content) return null;
+    var dueAt = sanitizeEpochMs(raw.dueAt, 0);
+    if (!dueAt) return null;
+    var createdAt = sanitizeEpochMs(raw.createdAt, 0) || Date.now();
+    var completed = Boolean(raw.completed);
+    var completedAt = completed ? (sanitizeEpochMs(raw.completedAt, 0) || createdAt) : 0;
+    return {
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : generateHomeworkId(),
+      courseName: typeof raw.courseName === 'string' ? raw.courseName.trim().slice(0, 40) : '',
+      courseColor: sanitizeCourseColor(raw.courseColor),
+      content: content,
+      dueAt: dueAt,
+      stars: sanitizeStars(raw.stars),
+      completed: completed,
+      completedAt: completedAt,
+      notified24h: Boolean(raw.notified24h),
+      notifiedOverdue: Boolean(raw.notifiedOverdue),
+      createdAt: createdAt
+    };
+  }
+
+  function sanitizeHomeworks(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    var out = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < rawList.length; i++) {
+      var clean = sanitizeHomework(rawList[i]);
+      if (!clean || seen[clean.id]) continue;
+      seen[clean.id] = true;
+      out.push(clean);
+    }
+    return out;
+  }
+
+  function cloneHomework(hw) {
+    return {
+      id: hw.id,
+      courseName: hw.courseName || '',
+      courseColor: hw.courseColor || PRESET_COLORS[0].value,
+      content: hw.content,
+      dueAt: hw.dueAt,
+      stars: hw.stars || 0,
+      completed: Boolean(hw.completed),
+      completedAt: hw.completedAt || 0,
+      notified24h: Boolean(hw.notified24h),
+      notifiedOverdue: Boolean(hw.notifiedOverdue),
+      createdAt: hw.createdAt || 0
+    };
+  }
+
+  function sanitizeCourseNote(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var content = typeof raw.content === 'string' ? raw.content.trim().slice(0, 300) : '';
+    if (!content) return null;
+    var reminders = sanitizeReminderList(raw.reminders);
+    var remindEnabled = Boolean(raw.remindEnabled) && reminders.length > 0;
+    var createdAt = sanitizeEpochMs(raw.createdAt, 0) || Date.now();
+    return {
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : generateCourseNoteId(),
+      courseName: typeof raw.courseName === 'string' ? raw.courseName.trim().slice(0, 40) : '',
+      courseColor: sanitizeCourseColor(raw.courseColor),
+      content: content,
+      remindEnabled: remindEnabled,
+      reminders: remindEnabled ? reminders : [],
+      stars: sanitizeStars(raw.stars),
+      pinToToday: Boolean(raw.pinToToday),
+      createdAt: createdAt
+    };
+  }
+
+  function sanitizeCourseNotes(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    var out = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < rawList.length; i++) {
+      var clean = sanitizeCourseNote(rawList[i]);
+      if (!clean || seen[clean.id]) continue;
+      seen[clean.id] = true;
+      out.push(clean);
+    }
+    return out;
+  }
+
+  function cloneCourseNote(cn) {
+    return {
+      id: cn.id,
+      courseName: cn.courseName || '',
+      courseColor: cn.courseColor || PRESET_COLORS[0].value,
+      content: cn.content,
+      remindEnabled: Boolean(cn.remindEnabled),
+      reminders: Array.isArray(cn.reminders) ? cn.reminders.slice() : [],
+      stars: cn.stars || 0,
+      pinToToday: Boolean(cn.pinToToday),
+      createdAt: cn.createdAt || 0
+    };
+  }
+
+  function sanitizeRemark(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var content = typeof raw.content === 'string' ? raw.content.trim().slice(0, 300) : '';
+    if (!content) return null;
+    var reminders = sanitizeReminderList(raw.reminders);
+    var remindEnabled = Boolean(raw.remindEnabled) && reminders.length > 0;
+    var createdAt = sanitizeEpochMs(raw.createdAt, 0) || Date.now();
+    return {
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : generateRemarkId(),
+      content: content,
+      remindEnabled: remindEnabled,
+      reminders: remindEnabled ? reminders : [],
+      stars: sanitizeStars(raw.stars),
+      pinToToday: Boolean(raw.pinToToday),
+      createdAt: createdAt
+    };
+  }
+
+  function sanitizeRemarks(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    var out = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < rawList.length; i++) {
+      var clean = sanitizeRemark(rawList[i]);
+      if (!clean || seen[clean.id]) continue;
+      seen[clean.id] = true;
+      out.push(clean);
+    }
+    return out;
+  }
+
+  function cloneRemark(rm) {
+    return {
+      id: rm.id,
+      content: rm.content,
+      remindEnabled: Boolean(rm.remindEnabled),
+      reminders: Array.isArray(rm.reminders) ? rm.reminders.slice() : [],
+      stars: rm.stars || 0,
+      pinToToday: Boolean(rm.pinToToday),
+      createdAt: rm.createdAt || 0
+    };
+  }
 
   function sanitizeActiveStudy(raw) {
     if (!raw || typeof raw !== 'object') return null;
@@ -1164,6 +1370,9 @@
 
       var checkins = sanitizeDateCourseMap(parsed.checkins);
       var makeupCheckins = sanitizeDateCourseMap(parsed.makeupCheckins);
+      var homeworks = sanitizeHomeworks(parsed.homeworks);
+      var courseNotes = sanitizeCourseNotes(parsed.courseNotes);
+      var remarks = sanitizeRemarks(parsed.remarks);
 
       // 多学期存档兼容加载：旧版无 terms 时自动包装为当前学期；新版从 terms 恢复并保持顶层镜像同步
       var terms = [];
@@ -1191,6 +1400,8 @@
         courses = activeObj.courses.map(cloneCourse);
         checkins = cloneDateCourseMap(activeObj.checkins);
         makeupCheckins = cloneDateCourseMap(activeObj.makeupCheckins);
+        homeworks = (Array.isArray(activeObj.homeworks) ? activeObj.homeworks : []).map(cloneHomework);
+        courseNotes = (Array.isArray(activeObj.courseNotes) ? activeObj.courseNotes : []).map(cloneCourseNote);
       } else {
         var migratedTerm = createTermRecord({
           id: activeTermId || 'term_default',
@@ -1200,7 +1411,9 @@
           periods: periods,
           courses: courses,
           checkins: checkins,
-          makeupCheckins: makeupCheckins
+          makeupCheckins: makeupCheckins,
+          homeworks: homeworks,
+          courseNotes: courseNotes
         });
         terms = [migratedTerm];
         activeTermId = migratedTerm.id;
@@ -1237,6 +1450,7 @@
         parsed.coins === undefined ||
         !Array.isArray(parsed.decorations) ||
         !Array.isArray(parsed.campusRuns) ||
+        !Array.isArray(parsed.remarks) ||
         parsed.nickname === undefined ||
         parsed.onboardingSeen === undefined;
 
@@ -1248,6 +1462,9 @@
         courses: courses,
         checkins: checkins,
         makeupCheckins: makeupCheckins,
+        homeworks: homeworks,
+        courseNotes: courseNotes,
+        remarks: remarks,
         activeTermId: activeTermId,
         lastAutoTermId: lastAutoTermId,
         terms: terms,
@@ -1371,6 +1588,9 @@
       courses: s.courses.map(cloneCourse),
       checkins: cloneDateCourseMap(s.checkins),
       makeupCheckins: cloneDateCourseMap(s.makeupCheckins),
+      homeworks: (s.homeworks || []).map(cloneHomework),
+      courseNotes: (s.courseNotes || []).map(cloneCourseNote),
+      remarks: (s.remarks || []).map(cloneRemark),
       activeTermId: s.activeTermId,
       terms: (s.terms || []).map(cloneTermRecord),
       coins: s.coins || 0,
@@ -2137,7 +2357,9 @@
         periods: basePeriods,
         courses: [],
         checkins: {},
-        makeupCheckins: {}
+        makeupCheckins: {},
+        homeworks: [],
+        courseNotes: []
       });
       if (findTermById(s.terms, targetTerm.id)) {
         targetTerm.id = generateTermId('');
@@ -2369,6 +2591,385 @@
     return state.canteenSpins;
   }
 
+  // ==================== 作业、记要（当前学期）与备注（跨学期全局）CRUD 与排序 ====================
+  function getUniqueCourses() {
+    var state = ensureLoaded();
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < state.courses.length; i++) {
+      var c = state.courses[i];
+      var name = c && c.name ? c.name.trim() : '';
+      if (!name || seen[name]) continue;
+      seen[name] = true;
+      out.push({ name: name, color: c.color || PRESET_COLORS[0].value });
+    }
+    return out;
+  }
+
+  function getHomeworks() {
+    return (ensureLoaded().homeworks || []).map(cloneHomework);
+  }
+
+  function addHomework(input) {
+    var state = ensureLoaded();
+    var nowMs = getEffectiveNowMs();
+    var clean = sanitizeHomework({
+      id: generateHomeworkId(),
+      courseName: input && input.courseName,
+      courseColor: input && input.courseColor,
+      content: input && input.content,
+      dueAt: input && input.dueAt,
+      stars: input && input.stars,
+      completed: false,
+      completedAt: 0,
+      notified24h: false,
+      notifiedOverdue: false,
+      createdAt: (input && input.createdAt) || nowMs
+    });
+    if (!clean) return null;
+    if (!Array.isArray(state.homeworks)) state.homeworks = [];
+    state.homeworks.push(clean);
+    save(state);
+    return cloneHomework(clean);
+  }
+
+  function updateHomework(id, updates) {
+    var state = ensureLoaded();
+    if (!Array.isArray(state.homeworks)) return null;
+    for (var i = 0; i < state.homeworks.length; i++) {
+      if (state.homeworks[i].id === id) {
+        var old = state.homeworks[i];
+        var nextDueAt = updates.dueAt !== undefined ? updates.dueAt : old.dueAt;
+        var dueChanged = sanitizeEpochMs(nextDueAt, 0) !== old.dueAt;
+        var nextCompleted = updates.completed !== undefined ? Boolean(updates.completed) : old.completed;
+        var merged = {
+          id: old.id,
+          courseName: updates.courseName !== undefined ? updates.courseName : old.courseName,
+          courseColor: updates.courseColor !== undefined ? updates.courseColor : old.courseColor,
+          content: updates.content !== undefined ? updates.content : old.content,
+          dueAt: nextDueAt,
+          stars: updates.stars !== undefined ? updates.stars : old.stars,
+          completed: nextCompleted,
+          completedAt: nextCompleted
+            ? (updates.completedAt !== undefined ? updates.completedAt : (old.completedAt || getEffectiveNowMs()))
+            : 0,
+          notified24h: dueChanged ? false : (updates.notified24h !== undefined ? Boolean(updates.notified24h) : old.notified24h),
+          notifiedOverdue: dueChanged ? false : (updates.notifiedOverdue !== undefined ? Boolean(updates.notifiedOverdue) : old.notifiedOverdue),
+          createdAt: old.createdAt
+        };
+        var clean = sanitizeHomework(merged);
+        if (!clean) return null;
+        state.homeworks[i] = clean;
+        save(state);
+        return cloneHomework(clean);
+      }
+    }
+    return null;
+  }
+
+  function toggleHomeworkCompleted(id) {
+    var state = ensureLoaded();
+    if (!Array.isArray(state.homeworks)) return null;
+    for (var i = 0; i < state.homeworks.length; i++) {
+      if (state.homeworks[i].id === id) {
+        var nextDone = !state.homeworks[i].completed;
+        state.homeworks[i].completed = nextDone;
+        state.homeworks[i].completedAt = nextDone ? getEffectiveNowMs() : 0;
+        if (!nextDone) {
+          state.homeworks[i].notified24h = false;
+          state.homeworks[i].notifiedOverdue = false;
+        }
+        save(state);
+        return cloneHomework(state.homeworks[i]);
+      }
+    }
+    return null;
+  }
+
+  function removeHomework(id) {
+    var state = ensureLoaded();
+    var before = (state.homeworks || []).length;
+    state.homeworks = (state.homeworks || []).filter(function (h) { return h.id !== id; });
+    if (state.homeworks.length !== before) {
+      save(state);
+      return true;
+    }
+    return false;
+  }
+
+  function markHomeworkNotified(termId, hwId, flags) {
+    if (!hwId || !flags) return false;
+    var state = ensureLoaded();
+    syncActiveTermFromTopLevel(state);
+    var changed = false;
+    var targetTerm = termId ? findTermById(state.terms, termId) : null;
+    var searchTerms = targetTerm ? [targetTerm] : (state.terms || []);
+    for (var t = 0; t < searchTerms.length; t++) {
+      var list = searchTerms[t].homeworks || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === hwId) {
+          if (flags.notified24h && !list[i].notified24h) {
+            list[i].notified24h = true;
+            changed = true;
+          }
+          if (flags.notifiedOverdue && !list[i].notifiedOverdue) {
+            list[i].notifiedOverdue = true;
+            changed = true;
+          }
+          if (searchTerms[t].id === state.activeTermId && Array.isArray(state.homeworks)) {
+            for (var k = 0; k < state.homeworks.length; k++) {
+              if (state.homeworks[k].id === hwId) {
+                state.homeworks[k].notified24h = list[i].notified24h;
+                state.homeworks[k].notifiedOverdue = list[i].notifiedOverdue;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (changed) save(state);
+    return changed;
+  }
+
+  function getCourseNotes() {
+    return (ensureLoaded().courseNotes || []).map(cloneCourseNote);
+  }
+
+  function addCourseNote(input) {
+    var state = ensureLoaded();
+    var nowMs = getEffectiveNowMs();
+    var clean = sanitizeCourseNote({
+      id: generateCourseNoteId(),
+      courseName: input && input.courseName,
+      courseColor: input && input.courseColor,
+      content: input && input.content,
+      remindEnabled: input && input.remindEnabled,
+      reminders: input && input.reminders,
+      stars: input && input.stars,
+      pinToToday: input && input.pinToToday,
+      createdAt: (input && input.createdAt) || nowMs
+    });
+    if (!clean) return null;
+    if (!Array.isArray(state.courseNotes)) state.courseNotes = [];
+    state.courseNotes.push(clean);
+    save(state);
+    return cloneCourseNote(clean);
+  }
+
+  function updateCourseNote(id, updates) {
+    var state = ensureLoaded();
+    if (!Array.isArray(state.courseNotes)) return null;
+    for (var i = 0; i < state.courseNotes.length; i++) {
+      if (state.courseNotes[i].id === id) {
+        var old = state.courseNotes[i];
+        var clean = sanitizeCourseNote({
+          id: old.id,
+          courseName: updates.courseName !== undefined ? updates.courseName : old.courseName,
+          courseColor: updates.courseColor !== undefined ? updates.courseColor : old.courseColor,
+          content: updates.content !== undefined ? updates.content : old.content,
+          remindEnabled: updates.remindEnabled !== undefined ? updates.remindEnabled : old.remindEnabled,
+          reminders: updates.reminders !== undefined ? updates.reminders : old.reminders,
+          stars: updates.stars !== undefined ? updates.stars : old.stars,
+          pinToToday: updates.pinToToday !== undefined ? updates.pinToToday : old.pinToToday,
+          createdAt: old.createdAt
+        });
+        if (!clean) return null;
+        state.courseNotes[i] = clean;
+        save(state);
+        return cloneCourseNote(clean);
+      }
+    }
+    return null;
+  }
+
+  function removeCourseNote(id) {
+    var state = ensureLoaded();
+    var before = (state.courseNotes || []).length;
+    state.courseNotes = (state.courseNotes || []).filter(function (n) { return n.id !== id; });
+    if (state.courseNotes.length !== before) {
+      save(state);
+      return true;
+    }
+    return false;
+  }
+
+  function getRemarks() {
+    return (ensureLoaded().remarks || []).map(cloneRemark);
+  }
+
+  function addRemark(input) {
+    var state = ensureLoaded();
+    var nowMs = getEffectiveNowMs();
+    var clean = sanitizeRemark({
+      id: generateRemarkId(),
+      content: input && input.content,
+      remindEnabled: input && input.remindEnabled,
+      reminders: input && input.reminders,
+      stars: input && input.stars,
+      pinToToday: input && input.pinToToday,
+      createdAt: (input && input.createdAt) || nowMs
+    });
+    if (!clean) return null;
+    if (!Array.isArray(state.remarks)) state.remarks = [];
+    state.remarks.push(clean);
+    save(state);
+    return cloneRemark(clean);
+  }
+
+  function updateRemark(id, updates) {
+    var state = ensureLoaded();
+    if (!Array.isArray(state.remarks)) return null;
+    for (var i = 0; i < state.remarks.length; i++) {
+      if (state.remarks[i].id === id) {
+        var old = state.remarks[i];
+        var clean = sanitizeRemark({
+          id: old.id,
+          content: updates.content !== undefined ? updates.content : old.content,
+          remindEnabled: updates.remindEnabled !== undefined ? updates.remindEnabled : old.remindEnabled,
+          reminders: updates.reminders !== undefined ? updates.reminders : old.reminders,
+          stars: updates.stars !== undefined ? updates.stars : old.stars,
+          pinToToday: updates.pinToToday !== undefined ? updates.pinToToday : old.pinToToday,
+          createdAt: old.createdAt
+        });
+        if (!clean) return null;
+        state.remarks[i] = clean;
+        save(state);
+        return cloneRemark(clean);
+      }
+    }
+    return null;
+  }
+
+  function removeRemark(id) {
+    var state = ensureLoaded();
+    var before = (state.remarks || []).length;
+    state.remarks = (state.remarks || []).filter(function (r) { return r.id !== id; });
+    if (state.remarks.length !== before) {
+      save(state);
+      return true;
+    }
+    return false;
+  }
+
+  function getPrimaryReminderTime(item, nowMs) {
+    if (!item || !item.remindEnabled || !Array.isArray(item.reminders) || item.reminders.length === 0) {
+      return null;
+    }
+    var ref = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
+    for (var i = 0; i < item.reminders.length; i++) {
+      if (item.reminders[i] >= ref) return item.reminders[i];
+    }
+    return item.reminders[item.reminders.length - 1];
+  }
+
+  function compareCourseNames(aName, bName, dir) {
+    var ca = (aName || '').trim();
+    var cb = (bName || '').trim();
+    if (ca !== cb) {
+      if (!ca) return 1;
+      if (!cb) return -1;
+      var cmp = ca.localeCompare(cb, 'zh-CN');
+      return dir === 'desc' ? -cmp : cmp;
+    }
+    return 0;
+  }
+
+  function compareByReminder(a, b, dir, nowMs) {
+    var ta = getPrimaryReminderTime(a, nowMs);
+    var tb = getPrimaryReminderTime(b, nowMs);
+    var hasA = ta !== null;
+    var hasB = tb !== null;
+    // 无提醒时间始终排在最后
+    if (hasA !== hasB) return hasA ? -1 : 1;
+    if (!hasA && !hasB) {
+      // 无提醒时间：按重要星数先后（高星优先），星数相同按创建时间先后（早创建优先）
+      if ((a.stars || 0) !== (b.stars || 0)) return (b.stars || 0) - (a.stars || 0);
+      if ((a.createdAt || 0) !== (b.createdAt || 0)) return (a.createdAt || 0) - (b.createdAt || 0);
+      return String(a.id).localeCompare(String(b.id));
+    }
+    if (ta !== tb) return dir === 'desc' ? tb - ta : ta - tb;
+    if ((a.stars || 0) !== (b.stars || 0)) return (b.stars || 0) - (a.stars || 0);
+    return (a.createdAt || 0) - (b.createdAt || 0);
+  }
+
+  function sortHomeworks(list, sortKey, sortDir) {
+    var key = sortKey || 'due';
+    var dir = sortDir === 'desc' ? 'desc' : 'asc';
+    return (Array.isArray(list) ? list.slice() : []).sort(function (a, b) {
+      if (key === 'course') {
+        var cc = compareCourseNames(a.courseName, b.courseName, dir);
+        if (cc !== 0) return cc;
+        if (a.dueAt !== b.dueAt) return a.dueAt - b.dueAt;
+        if ((a.stars || 0) !== (b.stars || 0)) return (b.stars || 0) - (a.stars || 0);
+        return (a.createdAt || 0) - (b.createdAt || 0);
+      }
+      if (key === 'stars') {
+        if ((a.stars || 0) !== (b.stars || 0)) {
+          return dir === 'desc' ? (b.stars || 0) - (a.stars || 0) : (a.stars || 0) - (b.stars || 0);
+        }
+        if (a.dueAt !== b.dueAt) return a.dueAt - b.dueAt;
+        return (a.createdAt || 0) - (b.createdAt || 0);
+      }
+      if (key === 'created') {
+        if ((a.createdAt || 0) !== (b.createdAt || 0)) {
+          return dir === 'desc' ? (b.createdAt || 0) - (a.createdAt || 0) : (a.createdAt || 0) - (b.createdAt || 0);
+        }
+        return a.dueAt - b.dueAt;
+      }
+      // 默认按截止时间
+      if (a.dueAt !== b.dueAt) return dir === 'desc' ? b.dueAt - a.dueAt : a.dueAt - b.dueAt;
+      if ((a.stars || 0) !== (b.stars || 0)) return (b.stars || 0) - (a.stars || 0);
+      return (a.createdAt || 0) - (b.createdAt || 0);
+    });
+  }
+
+  function sortCourseNotes(list, sortKey, sortDir, nowMs) {
+    var key = sortKey || 'remind';
+    var dir = sortDir === 'desc' ? 'desc' : 'asc';
+    var refNow = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
+    return (Array.isArray(list) ? list.slice() : []).sort(function (a, b) {
+      if (key === 'course') {
+        var cc = compareCourseNames(a.courseName, b.courseName, dir);
+        if (cc !== 0) return cc;
+        return compareByReminder(a, b, 'asc', refNow);
+      }
+      if (key === 'stars') {
+        if ((a.stars || 0) !== (b.stars || 0)) {
+          return dir === 'desc' ? (b.stars || 0) - (a.stars || 0) : (a.stars || 0) - (b.stars || 0);
+        }
+        return (a.createdAt || 0) - (b.createdAt || 0);
+      }
+      if (key === 'created') {
+        if ((a.createdAt || 0) !== (b.createdAt || 0)) {
+          return dir === 'desc' ? (b.createdAt || 0) - (a.createdAt || 0) : (a.createdAt || 0) - (b.createdAt || 0);
+        }
+        return (b.stars || 0) - (a.stars || 0);
+      }
+      return compareByReminder(a, b, dir, refNow);
+    });
+  }
+
+  function sortRemarks(list, sortKey, sortDir, nowMs) {
+    var key = sortKey || 'remind';
+    var dir = sortDir === 'desc' ? 'desc' : 'asc';
+    var refNow = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
+    return (Array.isArray(list) ? list.slice() : []).sort(function (a, b) {
+      if (key === 'stars') {
+        if ((a.stars || 0) !== (b.stars || 0)) {
+          return dir === 'desc' ? (b.stars || 0) - (a.stars || 0) : (a.stars || 0) - (b.stars || 0);
+        }
+        return (a.createdAt || 0) - (b.createdAt || 0);
+      }
+      if (key === 'created') {
+        if ((a.createdAt || 0) !== (b.createdAt || 0)) {
+          return dir === 'desc' ? (b.createdAt || 0) - (a.createdAt || 0) : (a.createdAt || 0) - (b.createdAt || 0);
+        }
+        return (b.stars || 0) - (a.stars || 0);
+      }
+      return compareByReminder(a, b, dir, refNow);
+    });
+  }
+
   function clearAll() {
     var state = ensureLoaded();
     syncActiveTermFromTopLevel(state);
@@ -2376,6 +2977,9 @@
     state.courses = [];
     state.checkins = {};
     state.makeupCheckins = {};
+    state.homeworks = [];
+    state.courseNotes = [];
+    state.remarks = [];
     state.coins = 0;
     state.decorations = [];
     state.studySessions = [];
@@ -2387,6 +2991,8 @@
       active.courses = [];
       active.checkins = {};
       active.makeupCheckins = {};
+      active.homeworks = [];
+      active.courseNotes = [];
       state.terms = [active];
       state.activeTermId = active.id;
     }
@@ -2465,6 +3071,25 @@
     isOnboardingSeen: isOnboardingSeen,
     setOnboardingSeen: setOnboardingSeen,
     getPresetColors: getPresetColors,
+    getUniqueCourses: getUniqueCourses,
+    getHomeworks: getHomeworks,
+    addHomework: addHomework,
+    updateHomework: updateHomework,
+    toggleHomeworkCompleted: toggleHomeworkCompleted,
+    removeHomework: removeHomework,
+    markHomeworkNotified: markHomeworkNotified,
+    getCourseNotes: getCourseNotes,
+    addCourseNote: addCourseNote,
+    updateCourseNote: updateCourseNote,
+    removeCourseNote: removeCourseNote,
+    getRemarks: getRemarks,
+    addRemark: addRemark,
+    updateRemark: updateRemark,
+    removeRemark: removeRemark,
+    getPrimaryReminderTime: getPrimaryReminderTime,
+    sortHomeworks: sortHomeworks,
+    sortCourseNotes: sortCourseNotes,
+    sortRemarks: sortRemarks,
     findConflicts: findConflicts,
     recordCheckin: recordCheckin,
     loadDemo: loadDemo,

@@ -473,7 +473,7 @@
     var okBtn = document.createElement('button');
     okBtn.type = 'button';
     okBtn.className = 'btn btn-primary';
-    okBtn.textContent = '确认日期';
+    okBtn.textContent = opts.confirmText || '确认日期';
     okBtn.addEventListener('click', function () {
       hapticSelect();
       var chosen = formatYmd(selectedDate);
@@ -523,7 +523,9 @@
     // 常用校园时刻快捷胶囊
     var presetRow = document.createElement('div');
     presetRow.className = 'time-preset-row';
-    var presets = ['08:00', '09:40', '10:00', '14:00', '18:30', '19:00', '21:00'];
+    var presets = Array.isArray(opts.presets) && opts.presets.length > 0
+      ? opts.presets
+      : ['08:00', '09:40', '10:00', '14:00', '18:30', '19:00', '21:00'];
     for (var p = 0; p < presets.length; p++) {
       (function (ps) {
         var b = document.createElement('button');
@@ -548,7 +550,8 @@
     var hourGrid = document.createElement('div');
     hourGrid.className = 'picker-grid picker-grid-6';
     var hourBtns = [];
-    for (var h = 6; h <= 23; h++) {
+    var startHour = opts.fullDay ? 0 : 6;
+    for (var h = startHour; h <= 23; h++) {
       (function (hh) {
         var btn = document.createElement('button');
         btn.type = 'button';
@@ -635,7 +638,7 @@
     var okBtn = document.createElement('button');
     okBtn.type = 'button';
     okBtn.className = 'btn btn-primary';
-    okBtn.textContent = '确认时间';
+    okBtn.textContent = opts.confirmText || '确认时间';
     okBtn.addEventListener('click', function () {
       hapticSelect();
       var val = pad2(curH) + ':' + pad2(curM);

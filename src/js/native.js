@@ -3,7 +3,15 @@
 
   var BACKUP_KEY = 'ttown_backup_v1';
   var REMINDER_PREF_KEY = 'ttown.reminders.enabled';
+  var EXACT_PROMPTED_KEY = 'ttown.exact_alarm.prompted';
   var REMINDER_CHANNEL_ID = 'ttown_class_reminder';
+  var ITEM_CHANNEL_ID = 'ttown_item_reminder';
+  var CLASS_ID_MIN = 1000;
+  var CLASS_ID_MAX = 9999;
+  var ITEM_ID_MIN = 20000;
+  var ITEM_ID_MAX = 29999;
+  var IMMEDIATE_ID_BASE = 30000;
+  var DAY_MS = 24 * 60 * 60 * 1000;
 
   function getCapacitor() {
     return typeof window !== 'undefined' && window.Capacitor ? window.Capacitor : null;
@@ -293,19 +301,111 @@
     }
   }
 
-  function cancelClassReminders() {
+  function cancelNotificationsInRange(minId, maxId) {
     if (!isNative()) return Promise.resolve();
     var LN = getPlugins().LocalNotifications;
     if (!LN || typeof LN.getPending !== 'function') return Promise.resolve();
     return LN.getPending()
       .then(function (pending) {
         var list = (pending && pending.notifications) || [];
-        if (list.length === 0) return;
-        return LN.cancel({
-          notifications: list.map(function (n) { return { id: n.id }; })
-        });
+        var targets = [];
+        for (var i = 0; i < list.length; i++) {
+          var nid = Number(list[i] && list[i].id);
+          if (nid >= minId && nid <= maxId) {
+            targets.push({ id: nid });
+          }
+        }
+        if (targets.length === 0) return;
+        return LN.cancel({ notifications: targets });
       })
       .catch(function () {});
+  }
+
+  function cancelClassReminders() {
+    return cancelNotificationsInRange(CLASS_ID_MIN, CLASS_ID_MAX);
+  }
+
+  function cancelItemReminders() {
+    return cancelNotificationsInRange(ITEM_ID_MIN, ITEM_ID_MAX);
+  }
+
+  function ensureNotificationPermission(forcePrompt) {
+    if (!isNative()) return Promise.resolve(false);
+    var LN = getPlugins().LocalNotifications;
+    if (!LN || typeof LN.checkPermissions !== 'function') return Promise.resolve(false);
+    return LN.checkPermissions()
+      .then(function (p) {
+        if (p && p.display === 'granted') return true;
+        if (!forcePrompt || typeof LN.requestPermissions !== 'function') return false;
+        return LN.requestPermissions().then(function (req) {
+          return Boolean(req && req.display === 'granted');
+        });
+      })
+      .catch(function () {
+        return false;
+      });
+  }
+
+  function resolveExactNotificationFlag(forcePrompt) {
+    if (!isNative()) return Promise.resolve(false);
+    var LN = getPlugins().LocalNotifications;
+    if (!LN || typeof LN.checkExactNotificationSetting !== 'function') {
+      return Promise.resolve(false);
+    }
+    return LN.checkExactNotificationSetting()
+      .then(function (res) {
+        if (res && res.exact_alarm === 'granted') return true;
+        if (!forcePrompt) return false;
+        try {
+          if (window.localStorage && window.localStorage.getItem(EXACT_PROMPTED_KEY) === '1') {
+            return false;
+          }
+          if (window.localStorage) {
+            window.localStorage.setItem(EXACT_PROMPTED_KEY, '1');
+          }
+        } catch (err) {
+          return false;
+        }
+        return true;
+      })
+      .catch(function () {
+        return false;
+      });
+  }
+
+  function hashImmediateId(str) {
+    var h = 2166136261;
+    var s = String(str || '');
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return IMMEDIATE_ID_BASE + ((h >>> 0) % 9000);
+  }
+
+  function formatNotifDateTime(ms) {
+    var d = new Date(ms);
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    var hh = d.getHours() < 10 ? '0' + d.getHours() : String(d.getHours());
+    var mm = d.getMinutes() < 10 ? '0' + d.getMinutes() : String(d.getMinutes());
+    return m + '/' + day + ' ' + hh + ':' + mm;
+  }
+
+  function formatNotifRemaining(msLeft) {
+    var mins = Math.max(1, Math.ceil(msLeft / 60000));
+    if (mins < 60) return mins + ' 分钟';
+    var h = Math.floor(mins / 60);
+    var rm = mins % 60;
+    return rm > 0 ? h + ' 小时 ' + rm + ' 分' : h + ' 小时';
+  }
+
+  function formatStarsPrefix(stars) {
+    var n = Math.max(0, Math.min(6, parseInt(stars, 10) || 0));
+    if (n <= 0) return '';
+    var s = '';
+    for (var i = 0; i < n; i++) s += '★';
+    return s + ' ';
   }
 
   function syncClassReminders(state, forcePrompt) {
@@ -319,15 +419,7 @@
       });
     }
 
-    var permPromise = LN.checkPermissions().then(function (p) {
-      if (p && p.display === 'granted') return true;
-      if (!forcePrompt) return false;
-      return LN.requestPermissions().then(function (req) {
-        return Boolean(req && req.display === 'granted');
-      });
-    });
-
-    return permPromise.then(function (granted) {
+    return ensureNotificationPermission(forcePrompt).then(function (granted) {
       if (!granted) {
         return { ok: false, reason: 'denied' };
       }
@@ -343,85 +435,304 @@
           }).catch(function () {})
         : Promise.resolve();
 
-      return channelPromise.then(function () {
-        return cancelClassReminders();
-      }).then(function () {
-        var termList = (state && Array.isArray(state.terms) && state.terms.length > 0)
-          ? state.terms
-          : [{
-              courses: (state && state.courses) || [],
-              periods: (state && state.periods) || [],
-              semester: (state && state.semester) || null
-            }];
-        if (!TT.store) return { ok: true, count: 0 };
+      return Promise.all([channelPromise, resolveExactNotificationFlag(forcePrompt)]).then(function (pair) {
+        var useExact = Boolean(pair[1]);
+        return cancelClassReminders().then(function () {
+          var termList = (state && Array.isArray(state.terms) && state.terms.length > 0)
+            ? state.terms
+            : [{
+                courses: (state && state.courses) || [],
+                periods: (state && state.periods) || [],
+                semester: (state && state.semester) || null
+              }];
+          if (!TT.store) return { ok: true, count: 0 };
 
-        var now = new Date();
-        var notifications = [];
-        var nextId = 1001;
+          var now = new Date();
+          var notifications = [];
+          var nextId = 1001;
 
-        for (var offset = 0; offset < 7; offset++) {
-          var targetDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 0, 0, 0, 0);
-          var dayIdx = targetDate.getDay() === 0 ? 7 : targetDate.getDay();
+          for (var offset = 0; offset < 7; offset++) {
+            var targetDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 0, 0, 0, 0);
+            var dayIdx = targetDate.getDay() === 0 ? 7 : targetDate.getDay();
 
-          for (var tIdx = 0; tIdx < termList.length; tIdx++) {
-            var termObj = termList[tIdx];
-            var courses = (termObj && termObj.courses) || [];
-            var periods = (termObj && termObj.periods) || [];
-            var semester = (termObj && termObj.semester) || null;
-            if (courses.length === 0) continue;
+            for (var tIdx = 0; tIdx < termList.length; tIdx++) {
+              var termObj = termList[tIdx];
+              var courses = (termObj && termObj.courses) || [];
+              var periods = (termObj && termObj.periods) || [];
+              var semester = (termObj && termObj.semester) || null;
+              if (courses.length === 0) continue;
 
-            var meta = typeof TT.store.getSemesterWeekMeta === 'function'
-              ? TT.store.getSemesterWeekMeta(targetDate, semester)
-              : TT.store.getSemesterWeek(targetDate, semester);
-            if (!meta.inRange) continue;
+              var meta = typeof TT.store.getSemesterWeekMeta === 'function'
+                ? TT.store.getSemesterWeekMeta(targetDate, semester)
+                : TT.store.getSemesterWeek(targetDate, semester);
+              if (!meta.inRange) continue;
 
-            for (var i = 0; i < courses.length; i++) {
-              var c = courses[i];
-              if (!c || c.day !== dayIdx) continue;
-              if (!TT.store.isCourseActiveInWeek(c, meta.rawWeek)) continue;
+              for (var i = 0; i < courses.length; i++) {
+                var c = courses[i];
+                if (!c || c.day !== dayIdx) continue;
+                if (!TT.store.isCourseActiveInWeek(c, meta.rawWeek)) continue;
 
-              var startStr = c.customStart;
-              if (!startStr) {
-                var sp = periods[c.startPeriod - 1];
-                startStr = sp ? sp.start : '';
+                var startStr = c.customStart;
+                if (!startStr) {
+                  var sp = periods[c.startPeriod - 1];
+                  startStr = sp ? sp.start : '';
+                }
+                if (!startStr || startStr.indexOf(':') === -1) continue;
+                var hm = startStr.split(':');
+                var h = parseInt(hm[0], 10);
+                var m = parseInt(hm[1], 10);
+                if (isNaN(h) || isNaN(m)) continue;
+
+                var classTime = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), h, m, 0, 0);
+                var fireAt = new Date(classTime.getTime() - 15 * 60 * 1000);
+                if (fireAt.getTime() <= now.getTime() + 10000) continue;
+
+                var locPart = c.location ? ' · 地点：' + c.location : '';
+                notifications.push({
+                  id: nextId++,
+                  title: '⏰ 15 分钟后上课：' + c.name,
+                  body: startStr + ' 开课' + locPart,
+                  channelId: REMINDER_CHANNEL_ID,
+                  schedule: { at: fireAt, allowWhileIdle: true },
+                  isExactNotification: useExact,
+                  foreground: true,
+                  autoCancel: true,
+                  smallIcon: 'ic_stat_town',
+                  iconColor: '#e76f51'
+                });
+                if (notifications.length >= 45) break;
               }
-              if (!startStr || startStr.indexOf(':') === -1) continue;
-              var hm = startStr.split(':');
-              var h = parseInt(hm[0], 10);
-              var m = parseInt(hm[1], 10);
-              if (isNaN(h) || isNaN(m)) continue;
-
-              var classTime = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), h, m, 0, 0);
-              var fireAt = new Date(classTime.getTime() - 15 * 60 * 1000);
-              if (fireAt.getTime() <= now.getTime() + 10000) continue;
-
-              var locPart = c.location ? ' · 地点：' + c.location : '';
-              notifications.push({
-                id: nextId++,
-                title: '⏰ 15 分钟后上课：' + c.name,
-                body: startStr + ' 开课' + locPart,
-                channelId: REMINDER_CHANNEL_ID,
-                schedule: { at: fireAt },
-                smallIcon: 'ic_stat_town',
-                iconColor: '#e76f51'
-              });
               if (notifications.length >= 45) break;
             }
             if (notifications.length >= 45) break;
           }
-          if (notifications.length >= 45) break;
-        }
 
-        if (notifications.length === 0) {
-          return { ok: true, count: 0 };
-        }
-        return LN.schedule({ notifications: notifications }).then(function () {
-          return { ok: true, count: notifications.length };
+          if (notifications.length === 0) {
+            return { ok: true, count: 0 };
+          }
+          return LN.schedule({ notifications: notifications }).then(function () {
+            return { ok: true, count: notifications.length };
+          });
         });
       });
     }).catch(function () {
       return { ok: false, reason: 'error' };
     });
+  }
+
+  // ==================== 作业（24h前/超时）、记要与备注多提醒原生本地通知 ====================
+  function syncItemReminders(state, forcePrompt) {
+    if (!isNative()) return Promise.resolve({ ok: false, reason: 'not_native' });
+    var LN = getPlugins().LocalNotifications;
+    if (!LN) return Promise.resolve({ ok: false, reason: 'no_plugin' });
+
+    var nowMs = Date.now();
+    var termList = (state && Array.isArray(state.terms) && state.terms.length > 0)
+      ? state.terms
+      : [{
+          id: (state && state.activeTermId) || '',
+          homeworks: (state && state.homeworks) || [],
+          courseNotes: (state && state.courseNotes) || []
+        }];
+    var remarks = (state && Array.isArray(state.remarks)) ? state.remarks : [];
+
+    var scheduledCandidates = [];
+    var immediateCandidates = [];
+    var markRecords = [];
+
+    for (var t = 0; t < termList.length; t++) {
+      var term = termList[t];
+      var termId = (term && term.id) || '';
+      var hws = (term && Array.isArray(term.homeworks)) ? term.homeworks : [];
+      for (var i = 0; i < hws.length; i++) {
+        var hw = hws[i];
+        if (!hw || hw.completed || !hw.dueAt) continue;
+        var msLeft = hw.dueAt - nowMs;
+        var courseTag = hw.courseName ? '[' + hw.courseName + '] ' : '';
+        var starTag = formatStarsPrefix(hw.stars);
+        var snippet = hw.content.length > 60 ? hw.content.slice(0, 60) + '…' : hw.content;
+
+        if (msLeft > DAY_MS) {
+          scheduledCandidates.push({
+            atMs: hw.dueAt - DAY_MS,
+            title: '📝 作业不足 24 小时截止',
+            body: courseTag + starTag + snippet + '（截止 ' + formatNotifDateTime(hw.dueAt) + '）',
+            extra: { kind: 'homework', itemId: hw.id, termId: termId }
+          });
+          scheduledCandidates.push({
+            atMs: hw.dueAt,
+            title: '⏰ 作业已超时',
+            body: courseTag + starTag + snippet + ' 已超过截止时间！',
+            extra: { kind: 'homework', itemId: hw.id, termId: termId }
+          });
+        } else if (msLeft > 0) {
+          if (!hw.notified24h) {
+            immediateCandidates.push({
+              id: hashImmediateId('hw24_' + hw.id + '_' + hw.dueAt),
+              title: '📝 作业不足 24 小时截止',
+              body: courseTag + starTag + snippet + '（剩余 ' + formatNotifRemaining(msLeft) + '）',
+              extra: { kind: 'homework', itemId: hw.id, termId: termId }
+            });
+            markRecords.push({ termId: termId, hwId: hw.id, flags: { notified24h: true } });
+          }
+          if (msLeft > 3000) {
+            scheduledCandidates.push({
+              atMs: hw.dueAt,
+              title: '⏰ 作业已超时',
+              body: courseTag + starTag + snippet + ' 已超过截止时间！',
+              extra: { kind: 'homework', itemId: hw.id, termId: termId }
+            });
+          }
+        } else {
+          if (!hw.notifiedOverdue) {
+            immediateCandidates.push({
+              id: hashImmediateId('hwod_' + hw.id + '_' + hw.dueAt),
+              title: '⏰ 作业已超时',
+              body: courseTag + starTag + snippet + '（截止于 ' + formatNotifDateTime(hw.dueAt) + '）',
+              extra: { kind: 'homework', itemId: hw.id, termId: termId }
+            });
+            markRecords.push({ termId: termId, hwId: hw.id, flags: { notifiedOverdue: true } });
+          }
+        }
+      }
+
+      var cnotes = (term && Array.isArray(term.courseNotes)) ? term.courseNotes : [];
+      for (var j = 0; j < cnotes.length; j++) {
+        var cn = cnotes[j];
+        if (!cn || !cn.remindEnabled || !Array.isArray(cn.reminders)) continue;
+        var cnStar = formatStarsPrefix(cn.stars);
+        var cnBody = cnStar + (cn.content.length > 70 ? cn.content.slice(0, 70) + '…' : cn.content);
+        var cnTitle = cn.courseName ? '📌 记要提醒 · ' + cn.courseName : '📌 记要提醒';
+        for (var r1 = 0; r1 < cn.reminders.length; r1++) {
+          var ts1 = cn.reminders[r1];
+          if (ts1 > nowMs + 2000) {
+            scheduledCandidates.push({
+              atMs: ts1,
+              title: cnTitle,
+              body: cnBody,
+              extra: { kind: 'note', itemId: cn.id, termId: termId }
+            });
+          }
+        }
+      }
+    }
+
+    for (var k = 0; k < remarks.length; k++) {
+      var rm = remarks[k];
+      if (!rm || !rm.remindEnabled || !Array.isArray(rm.reminders)) continue;
+      var rmStar = formatStarsPrefix(rm.stars);
+      var rmBody = rmStar + (rm.content.length > 70 ? rm.content.slice(0, 70) + '…' : rm.content);
+      for (var r2 = 0; r2 < rm.reminders.length; r2++) {
+        var ts2 = rm.reminders[r2];
+        if (ts2 > nowMs + 2000) {
+          scheduledCandidates.push({
+            atMs: ts2,
+            title: '🔔 重要备注提醒',
+            body: rmBody,
+            extra: { kind: 'remark', itemId: rm.id }
+          });
+        }
+      }
+    }
+
+    if (scheduledCandidates.length === 0 && immediateCandidates.length === 0) {
+      return cancelItemReminders().then(function () {
+        return { ok: true, count: 0, immediateCount: 0 };
+      });
+    }
+
+    return ensureNotificationPermission(forcePrompt).then(function (granted) {
+      if (!granted) {
+        return { ok: false, reason: 'denied' };
+      }
+
+      var channelPromise = typeof LN.createChannel === 'function'
+        ? LN.createChannel({
+            id: ITEM_CHANNEL_ID,
+            name: '作业与事项提醒',
+            description: '作业截止前 24 小时、已超时提醒，以及记要与备注定时提醒',
+            importance: 4,
+            visibility: 1,
+            vibration: true
+          }).catch(function () {})
+        : Promise.resolve();
+
+      return Promise.all([channelPromise, resolveExactNotificationFlag(forcePrompt)]).then(function (pair) {
+        var useExact = Boolean(pair[1]);
+        return cancelItemReminders().then(function () {
+          scheduledCandidates.sort(function (a, b) { return a.atMs - b.atMs; });
+          var capped = scheduledCandidates.slice(0, 80);
+          var nextId = ITEM_ID_MIN + 1;
+          var scheduledBatch = [];
+          for (var s = 0; s < capped.length; s++) {
+            var item = capped[s];
+            scheduledBatch.push({
+              id: nextId++,
+              title: item.title,
+              body: item.body,
+              channelId: ITEM_CHANNEL_ID,
+              schedule: { at: new Date(item.atMs), allowWhileIdle: true },
+              isExactNotification: useExact,
+              foreground: true,
+              autoCancel: true,
+              smallIcon: 'ic_stat_town',
+              iconColor: '#e76f51',
+              extra: item.extra
+            });
+          }
+
+          var immediateBatch = [];
+          for (var m = 0; m < immediateCandidates.length; m++) {
+            var im = immediateCandidates[m];
+            immediateBatch.push({
+              id: im.id,
+              title: im.title,
+              body: im.body,
+              channelId: ITEM_CHANNEL_ID,
+              isExactNotification: false,
+              foreground: true,
+              autoCancel: true,
+              smallIcon: 'ic_stat_town',
+              iconColor: '#e76f51',
+              extra: im.extra
+            });
+          }
+
+          var pSched = scheduledBatch.length > 0
+            ? LN.schedule({ notifications: scheduledBatch })
+            : Promise.resolve();
+
+          return pSched.then(function () {
+            if (immediateBatch.length === 0) {
+              return { ok: true, count: scheduledBatch.length, immediateCount: 0 };
+            }
+            return LN.schedule({ notifications: immediateBatch }).then(function () {
+              if (TT.store && typeof TT.store.markHomeworkNotified === 'function') {
+                for (var mk = 0; mk < markRecords.length; mk++) {
+                  TT.store.markHomeworkNotified(markRecords[mk].termId, markRecords[mk].hwId, markRecords[mk].flags);
+                }
+              }
+              return { ok: true, count: scheduledBatch.length, immediateCount: immediateBatch.length };
+            });
+          });
+        });
+      });
+    }).catch(function () {
+      return { ok: false, reason: 'error' };
+    });
+  }
+
+  function registerNotificationTap(handler) {
+    if (!isNative() || typeof handler !== 'function') return;
+    var LN = getPlugins().LocalNotifications;
+    if (!LN || typeof LN.addListener !== 'function') return;
+    try {
+      LN.addListener('localNotificationActionPerformed', function (ev) {
+        handler(ev && ev.notification && ev.notification.extra ? ev.notification.extra : null);
+      });
+    } catch (err) {
+      // 忽略监听异常
+    }
   }
 
   TT.native = {
@@ -439,7 +750,11 @@
     restoreBackupIfMissing: restoreBackupIfMissing,
     isRemindersEnabled: isRemindersEnabled,
     setRemindersEnabled: setRemindersEnabled,
+    ensureNotificationPermission: ensureNotificationPermission,
     syncClassReminders: syncClassReminders,
-    cancelClassReminders: cancelClassReminders
+    cancelClassReminders: cancelClassReminders,
+    syncItemReminders: syncItemReminders,
+    cancelItemReminders: cancelItemReminders,
+    registerNotificationTap: registerNotificationTap
   };
 })(window.TT = window.TT || {});
