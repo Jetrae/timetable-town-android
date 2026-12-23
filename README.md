@@ -4,7 +4,7 @@
 
 **课表小镇（Timetable Town）Android 版**是一款面向大学生日常使用的**完全离线、零外部 CDN、原生封装**像素风校园课表 App。基于 Capacitor 9 封装（包名 `com.timetabletown.app`，适配 Android 8.0+ / API 26+，已实测 Android 16），将多学期大学课表、自动作息同步、离线教务文档解析、像素小镇实时动画、图书馆正向专注、校园跑打卡与 15 枚 4 阶勋章融为一体。
 
-- **当前版本**：`v2.2.0`（`versionCode: 20200`）
+- **当前版本**：`v2.2.1`（`versionCode: 20201`）
 - **应用包名**：`com.timetabletown.app`
 - **适用平台**：Android 8.0+（API 26+），同时支持在本地浏览器直接打开 `src/index.html` 快速调试
 

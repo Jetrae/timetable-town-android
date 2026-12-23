@@ -2527,7 +2527,7 @@
       .map(cloneCourse);
   }
 
-  // 记录到课打卡或补卡（同一天同一门课按 id 与同名去重，每天只记一次）
+  // 记录到课打卡或补卡（同一天按排课时段 courseId 去重，同名不同时段/教室可分别独立打卡）
   function recordCheckin(dateKey, courseId, isMakeup) {
     if (!isValidDateKey(dateKey) || !courseId) {
       return { ok: false, reason: 'invalid' };
@@ -2543,16 +2543,9 @@
     if (!targetCourse) return { ok: false, reason: 'not_found' };
 
     var dayList = state.checkins[dateKey] || [];
-    var targetName = targetCourse.name.trim();
     for (var j = 0; j < dayList.length; j++) {
-      var existingId = dayList[j];
-      if (existingId === courseId) {
+      if (dayList[j] === courseId) {
         return { ok: false, reason: 'duplicate' };
-      }
-      for (var k = 0; k < state.courses.length; k++) {
-        if (state.courses[k].id === existingId && state.courses[k].name.trim() === targetName) {
-          return { ok: false, reason: 'duplicate' };
-        }
       }
     }
 

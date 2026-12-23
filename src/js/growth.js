@@ -164,29 +164,29 @@
     return false;
   }
 
-  // 判断某天某门课是否已打卡（同一天按 id 与同名去重）
+  // 判断某天某节排课时段是否已打卡（按 course.id 精准匹配，同名不同时段/教室互不串态）
   function getCheckinStateForCourse(state, dateKey, course) {
-    if (!state || !course) return { checked: false, isMakeup: false };
+    if (!state || !course || !course.id) return { checked: false, isMakeup: false };
     var checkins = state.checkins || {};
     var makeups = state.makeupCheckins || {};
     var dayList = checkins[dateKey] || [];
     if (dayList.length === 0) return { checked: false, isMakeup: false };
 
     var makeupDayList = makeups[dateKey] || [];
-    var courseMap = buildCourseMap(state.courses);
-    var targetName = course.name ? course.name.trim() : '';
-
     for (var i = 0; i < dayList.length; i++) {
       var id = dayList[i];
       if (id === course.id) {
         return { checked: true, isMakeup: makeupDayList.indexOf(id) !== -1 };
       }
-      var other = courseMap[id];
-      if (other && other.name && other.name.trim() === targetName) {
-        return { checked: true, isMakeup: makeupDayList.indexOf(id) !== -1 };
-      }
     }
     return { checked: false, isMakeup: false };
+  }
+
+  // 判断某天指定排课时段（courseId）是否有打卡记录
+  function hasCourseSlotCheckinOnDate(state, dateKey, courseId) {
+    if (!state || !courseId) return false;
+    var dayList = (state.checkins && state.checkins[dateKey]) || [];
+    return dayList.indexOf(courseId) !== -1;
   }
 
   // 判断某天指定课程名是否有打卡记录
@@ -214,6 +214,29 @@
 
     var dateKey = formatDateKey(date);
     var checkInfo = getCheckinStateForCourse(state, dateKey, status.course);
+
+    // 若当前上课时段已打卡，且下一节（含同名连堂不同时段）已进入课前 10 分钟窗口且未打卡，则自动切换至下一节打卡
+    if (
+      status.type === 'in_class' &&
+      checkInfo.checked &&
+      status.nextCourse &&
+      status.nextCourseIsToday &&
+      status.nextCourse.id !== status.course.id &&
+      typeof status.minutesToNext === 'number' &&
+      status.minutesToNext <= 10
+    ) {
+      var nextCheckInfo = getCheckinStateForCourse(state, dateKey, status.nextCourse);
+      if (!nextCheckInfo.checked) {
+        return {
+          course: status.nextCourse,
+          dateKey: dateKey,
+          checked: false,
+          isMakeup: false,
+          statusType: 'before_class'
+        };
+      }
+    }
+
     return {
       course: status.course,
       dateKey: dateKey,
@@ -280,7 +303,7 @@
     var makeups = (state && state.makeupCheckins) || {};
     var courseMap = buildCourseMap(courses);
 
-    // 1. 累计成长值与到课次数（按课程名聚合，每天最多记一次）
+    // 1. 累计成长值与到课次数（同名课程聚合到同一栋教学楼，同日不同排课时段按 courseId 各自独立计分）
     var points = 0;
     var attendCount = 0;
     var makeupCount = 0;
@@ -290,28 +313,26 @@
       var dk = dateKeys[i];
       var dayIds = checkins[dk] || [];
       var makeupIds = makeups[dk] || [];
-      var matchedId = null;
+      var seenIds = Object.create(null);
 
       for (var j = 0; j < dayIds.length; j++) {
-        var c = courseMap[dayIds[j]];
+        var cid = dayIds[j];
+        if (!cid || seenIds[cid]) continue;
+        var c = courseMap[cid];
         if (c && c.name && c.name.trim() === nameKey) {
-          matchedId = dayIds[j];
-          break;
-        }
-      }
-
-      if (matchedId) {
-        attendCount += 1;
-        if (makeupIds.indexOf(matchedId) !== -1) {
-          makeupCount += 1;
-          points += POINTS_MAKEUP;
-        } else {
-          points += POINTS_NORMAL;
+          seenIds[cid] = true;
+          attendCount += 1;
+          if (makeupIds.indexOf(cid) !== -1) {
+            makeupCount += 1;
+            points += POINTS_MAKEUP;
+          } else {
+            points += POINTS_NORMAL;
+          }
         }
       }
     }
 
-    // 2. 连续缺勤检测（从未打卡的新用户不生杂草；仅从首次有效打卡日起算，最多回看 28 天）
+    // 2. 连续缺勤检测（从未打卡的新用户不生杂草；仅从首次有效打卡日起算，最多回看 28 天；按每节排课时段顺次判定）
     var matchingSlots = courses.filter(function (c) {
       return c && c.name && c.name.trim() === nameKey;
     });
@@ -328,32 +349,47 @@
         var curKey = formatDateKey(cur);
         var curDayIdx = getDayIndex(cur);
         var isToday = cur.getTime() === todayStart.getTime();
-        var checkedToday = hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey);
 
-        if (checkedToday) {
-          consecutiveMisses = 0;
-          continue;
-        }
-
-        // 检查该日是否有已结束的该课程时段（跳过单双周轮空与课程创建前的历史场次）
-        var hasEndedSlot = false;
+        var daySlots = [];
         for (var s = 0; s < matchingSlots.length; s++) {
           if (matchingSlots[s].day !== curDayIdx) continue;
           if (!isCourseActiveOnDate(matchingSlots[s], cur, state)) continue;
-          if (isSlotBeforeCourseCreation(matchingSlots[s], cur, periods, date)) continue;
-          if (!isToday) {
-            hasEndedSlot = true;
-            break;
-          }
-          var rng = getCourseRange(matchingSlots[s], periods);
-          if (rng && nowMin >= rng.endMin) {
-            hasEndedSlot = true;
-            break;
-          }
+          daySlots.push(matchingSlots[s]);
         }
 
-        if (hasEndedSlot) {
-          consecutiveMisses += 1;
+        if (daySlots.length === 0) {
+          if (hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey)) {
+            consecutiveMisses = 0;
+          }
+          continue;
+        }
+
+        daySlots.sort(function (a, b) {
+          var ra = getCourseRange(a, periods);
+          var rb = getCourseRange(b, periods);
+          var sa = ra ? ra.startMin : (a.startPeriod || 0) * 60;
+          var sb = rb ? rb.startMin : (b.startPeriod || 0) * 60;
+          if (sa !== sb) return sa - sb;
+          if (a.startPeriod !== b.startPeriod) return a.startPeriod - b.startPeriod;
+          if (a.endPeriod !== b.endPeriod) return a.endPeriod - b.endPeriod;
+          return String(a.id).localeCompare(String(b.id));
+        });
+
+        for (var ds = 0; ds < daySlots.length; ds++) {
+          var slot = daySlots[ds];
+          if (hasCourseSlotCheckinOnDate(state, curKey, slot.id)) {
+            consecutiveMisses = 0;
+            continue;
+          }
+          if (isSlotBeforeCourseCreation(slot, cur, periods, date)) continue;
+          if (!isToday) {
+            consecutiveMisses += 1;
+            continue;
+          }
+          var rng = getCourseRange(slot, periods);
+          if (rng && nowMin >= rng.endMin) {
+            consecutiveMisses += 1;
+          }
         }
       }
     }
@@ -394,7 +430,6 @@
       return { type: 'sunny', label: '晴天', icon: '☀️', rate: null, attended: 0, totalEnded: 0 };
     }
 
-    var courseMap = buildCourseMap(courses);
     var todayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
     var nowMin = date.getHours() * 60 + date.getMinutes();
     var weekMon = getWeekMonday(date);
@@ -407,15 +442,13 @@
       var curDayIdx = getDayIndex(cur);
       var isToday = cur.getTime() === todayStart.getTime();
 
-      // 同一天按课程名去重统计（无原型链防保留字碰撞，且排除课程创建前已结束的历史时段）
-      var seenNames = Object.create(null);
+      // 按每日实际有效排课时段（course.id）逐节统计到课率，排除课程创建/改排课前已结束且未打卡的历史时段
       for (var i = 0; i < courses.length; i++) {
         var c = courses[i];
-        if (!c || !c.name || c.day !== curDayIdx) continue;
+        if (!c || !c.id || !c.name || c.day !== curDayIdx) continue;
         if (!isCourseActiveOnDate(c, cur, state)) continue;
-        var nameKey = c.name.trim();
-        if (!nameKey || seenNames[nameKey]) continue;
-        if (isSlotBeforeCourseCreation(c, cur, periods, date) && !hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey)) {
+        var checkedSlot = hasCourseSlotCheckinOnDate(state, curKey, c.id);
+        if (isSlotBeforeCourseCreation(c, cur, periods, date) && !checkedSlot) {
           continue;
         }
 
@@ -426,9 +459,8 @@
         }
 
         if (ended) {
-          seenNames[nameKey] = true;
           totalEnded += 1;
-          if (hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey)) {
+          if (checkedSlot) {
             attended += 1;
           }
         }
@@ -479,12 +511,11 @@
     return best;
   }
 
-  // 统计达成「全勤一周」的自然周数量（任一自然周内该周实际有效的全部排课均完成打卡，兼容单双周与周次范围）
+  // 统计达成「全勤一周」的自然周数量（任一自然周内该周实际有效的全部排课时段均完成打卡，兼容单双周与周次范围）
   function countFullWeeks(state, now) {
     var courses = (state && state.courses) || [];
     if (courses.length === 0) return { count: 0, bestAttended: 0, bestTotal: 0 };
 
-    var courseMap = buildCourseMap(courses);
     var periods = (state && state.periods) || [];
     var nowDate = toValidDate(now);
     var checkins = state.checkins || {};
@@ -514,25 +545,23 @@
         var dayDate = addDays(weekStart, offset);
         var dayKey = formatDateKey(dayDate);
         var dayIdx = offset + 1;
-        var expectedNames = [];
+        var expectedIds = [];
 
         for (var i = 0; i < courses.length; i++) {
           var c = courses[i];
-          if (!c || !c.name || c.day !== dayIdx) continue;
+          if (!c || !c.id || !c.name || c.day !== dayIdx) continue;
           if (!isCourseActiveOnDate(c, dayDate, state)) continue;
-          var key = c.name.trim();
-          if (!key) continue;
-          if (isSlotBeforeCourseCreation(c, dayDate, periods, nowDate) && !hasCourseNameCheckinOnDate(state, courseMap, dayKey, key)) {
+          if (isSlotBeforeCourseCreation(c, dayDate, periods, nowDate) && !hasCourseSlotCheckinOnDate(state, dayKey, c.id)) {
             continue;
           }
-          if (expectedNames.indexOf(key) === -1) {
-            expectedNames.push(key);
+          if (expectedIds.indexOf(c.id) === -1) {
+            expectedIds.push(c.id);
           }
         }
 
-        weekExpected += expectedNames.length;
-        for (var e = 0; e < expectedNames.length; e++) {
-          if (hasCourseNameCheckinOnDate(state, courseMap, dayKey, expectedNames[e])) {
+        weekExpected += expectedIds.length;
+        for (var e = 0; e < expectedIds.length; e++) {
+          if (hasCourseSlotCheckinOnDate(state, dayKey, expectedIds[e])) {
             weekAttended += 1;
           }
         }

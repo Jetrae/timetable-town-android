@@ -1336,7 +1336,7 @@
     var res = TT.growth.performCheckin(course.id, now, Boolean(isMakeup));
     if (!res.ok) {
       if (res.reason === 'duplicate') {
-        showToast('今天已经打过「' + course.name + '」的卡啦');
+        showToast('今天这节「' + course.name + '」已经打过卡啦');
       } else if (res.reason === 'too_early') {
         showToast('还没到本节课的打卡时间（课前 10 分钟开放打卡）');
       } else if (res.reason === 'not_scheduled') {
@@ -3125,7 +3125,7 @@
         if (target.checked) {
           var checkedPill = document.createElement('span');
           checkedPill.className = 'status-checked-pill';
-          checkedPill.textContent = target.isMakeup ? '今日已补卡 ✓' : '今日已打卡 ✓';
+          checkedPill.textContent = target.isMakeup ? '本节已补卡 ✓' : '本节已打卡 ✓';
           activeStatusAction.appendChild(checkedPill);
         } else {
           var checkinBtn = document.createElement('button');
