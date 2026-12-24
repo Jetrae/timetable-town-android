@@ -12,8 +12,20 @@
   <meta property="og:type" content="website">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' shape-rendering='crispEdges'%3E%3Crect width='32' height='32' rx='6' fill='%238ecae6'/%3E%3Crect x='0' y='24' width='32' height='8' fill='%237bb661'/%3E%3Crect x='6' y='14' width='20' height='12' fill='%23fffdf7' stroke='%233d2c2e' stroke-width='2'/%3E%3Cpolygon points='16,4 4,15 28,15' fill='%23e76f51' stroke='%233d2c2e' stroke-width='2'/%3E%3Crect x='13' y='19' width='6' height='7' fill='%23f4a261'/%3E%3Crect x='9' y='18' width='3' height='3' fill='%238ecae6'/%3E%3Crect x='20' y='18' width='3' height='3' fill='%238ecae6'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="css/style.css">
+  <script defer src="js/native.js"></script>
+  <script defer src="js/store.js"></script>
+  <script defer src="js/pickers.js"></script>
+  <script defer src="js/timetable.js"></script>
+  <script defer src="js/walker.js"></script>
+  <script defer src="js/growth.js"></script>
+  <script defer src="js/campus.js"></script>
+  <script defer src="js/town.js"></script>
+  <script defer src="js/share.js"></script>
+  <script defer src="js/io.js"></script>
+  <script defer src="js/app.js"></script>
 </head>
 <body>
+  <svg id="tt-svg-defs" hidden aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"><defs><symbol id="tt-star" viewBox="0 0 24 24"><path d="M12 2.2l2.92 5.92 6.53.95-4.73 4.61 1.12 6.5L12 17.1l-5.84 3.08 1.12-6.5L2.55 9.07l6.53-.95L12 2.2z"/></symbol></defs></svg>
   <div class="safe-top-shield" aria-hidden="true"></div>
   <div class="app-shell">
     <!-- 顶部栏 -->
@@ -526,7 +538,7 @@
               </div>
             </div>
             <div class="poster-preview-wrap">
-              <canvas id="poster-canvas" class="poster-canvas" width="1080" height="1440" aria-label="我的一周小镇海报预览"></canvas>
+              <canvas id="poster-canvas" class="poster-canvas" width="0" height="0" aria-label="我的一周小镇海报预览"></canvas>
             </div>
             <div class="poster-actions">
               <button type="button" id="btn-download-poster" class="btn btn-primary">💾 保存到相册</button>
@@ -978,17 +990,5 @@
 
   <!-- 提示条 -->
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-
-  <script src="js/native.js"></script>
-  <script src="js/store.js"></script>
-  <script src="js/pickers.js"></script>
-  <script src="js/timetable.js"></script>
-  <script src="js/walker.js"></script>
-  <script src="js/growth.js"></script>
-  <script src="js/campus.js"></script>
-  <script src="js/town.js"></script>
-  <script src="js/share.js"></script>
-  <script src="js/io.js"></script>
-  <script src="js/app.js"></script>
 </body>
 </html>

@@ -62,6 +62,49 @@
     return h * 60 + m;
   }
 
+  function buildPeriodMinutes(periods) {
+    var list = Array.isArray(periods) ? periods : [];
+    var starts = new Array(list.length);
+    var ends = new Array(list.length);
+    for (var i = 0; i < list.length; i++) {
+      starts[i] = list[i] ? parseTimeToMinutes(list[i].start) : null;
+      ends[i] = list[i] ? parseTimeToMinutes(list[i].end) : null;
+    }
+    return { starts: starts, ends: ends };
+  }
+
+  function getCourseRangeFast(course, periodMins) {
+    if (!course) return null;
+    if (course.customStart && course.customEnd) {
+      var cs = parseTimeToMinutes(course.customStart);
+      var ce = parseTimeToMinutes(course.customEnd);
+      if (cs !== null && ce !== null && ce > cs) {
+        return { startMin: cs, endMin: ce };
+      }
+    }
+    if (!periodMins || periodMins.starts.length === 0) return null;
+    var sp = course.startPeriod - 1;
+    var ep = course.endPeriod - 1;
+    if (sp < 0 || ep < 0 || sp >= periodMins.starts.length || ep >= periodMins.ends.length) return null;
+    var startMin = periodMins.starts[sp];
+    var endMin = periodMins.ends[ep];
+    if (startMin === null || endMin === null || endMin <= startMin) return null;
+    return { startMin: startMin, endMin: endMin };
+  }
+
+  function buildCourseRangeMap(courses, periods) {
+    var periodMins = buildPeriodMinutes(periods);
+    var map = Object.create(null);
+    var list = Array.isArray(courses) ? courses : [];
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (c && c.id) {
+        map[c.id] = getCourseRangeFast(c, periodMins);
+      }
+    }
+    return map;
+  }
+
   function getCourseRange(course, periods) {
     if (!course) return null;
     if (course.customStart && course.customEnd) {
@@ -81,14 +124,34 @@
     return { startMin: startMin, endMin: endMin };
   }
 
+  function getWeekMetaForDate(date, sem) {
+    if (!TT.store) return { inRange: true, rawWeek: 1 };
+    return typeof TT.store.getSemesterWeekMeta === 'function'
+      ? TT.store.getSemesterWeekMeta(date, sem)
+      : TT.store.getSemesterWeek(date, sem);
+  }
+
   function isCourseActiveOnDate(course, date, state) {
     if (!TT.store) return true;
     var sem = state && state.semester ? state.semester : null;
-    var info = typeof TT.store.getSemesterWeekMeta === 'function'
-      ? TT.store.getSemesterWeekMeta(date, sem)
-      : TT.store.getSemesterWeek(date, sem);
+    var info = getWeekMetaForDate(date, sem);
     if (!info.inRange) return false;
     return TT.store.isCourseActiveInWeek(course, info.rawWeek);
+  }
+
+  var allGrowthCacheKey = '';
+  var allGrowthCacheValue = null;
+  var badgesCacheKey = '';
+  var badgesCacheValue = null;
+
+  function getMatchingStoreVersion(state) {
+    if (!state || !TT.store) return -1;
+    if (typeof TT.store.getStateRef === 'function' && typeof TT.store.getStateVersion === 'function') {
+      if (state === TT.store.getStateRef()) {
+        return TT.store.getStateVersion();
+      }
+    }
+    return -1;
   }
 
   // 计算等级与进度信息
@@ -141,6 +204,27 @@
     return map;
   }
 
+  // 判断某场排课是否在课程创建或排课调整生效之前就已结束（快速版本，复用预解析的课程时间段）
+  function isSlotBeforeCourseCreationFast(course, year, month, day, rng, refNowMs) {
+    if (!course) return false;
+    var createdAt = course.createdAt > 0 ? course.createdAt : 0;
+    var schedUpdatedAt = course.scheduleUpdatedAt > 0 ? course.scheduleUpdatedAt : 0;
+    if (!createdAt && !schedUpdatedAt) return false;
+    var endMin = rng ? rng.endMin : 23 * 60 + 59;
+    var slotEndMs = new Date(
+      year,
+      month,
+      day,
+      Math.floor(endMin / 60),
+      endMin % 60,
+      0,
+      0
+    ).getTime();
+    if (schedUpdatedAt > 0 && slotEndMs <= schedUpdatedAt) return true;
+    if (createdAt > 0 && createdAt <= refNowMs && slotEndMs <= createdAt) return true;
+    return false;
+  }
+
   // 判断某场排课是否在课程创建或排课调整生效之前就已结束（避免中途加课或修改上课星期/时间被误判为历史缺勤/生杂草）
   function isSlotBeforeCourseCreation(course, slotDate, periods, nowDate) {
     if (!course) return false;
@@ -148,20 +232,15 @@
     var schedUpdatedAt = course.scheduleUpdatedAt > 0 ? course.scheduleUpdatedAt : 0;
     if (!createdAt && !schedUpdatedAt) return false;
     var rng = getCourseRange(course, periods);
-    var endMin = rng ? rng.endMin : 23 * 60 + 59;
-    var slotEndMs = new Date(
+    var refNowMs = nowDate ? nowDate.getTime() : Date.now();
+    return isSlotBeforeCourseCreationFast(
+      course,
       slotDate.getFullYear(),
       slotDate.getMonth(),
       slotDate.getDate(),
-      Math.floor(endMin / 60),
-      endMin % 60,
-      0,
-      0
-    ).getTime();
-    if (schedUpdatedAt > 0 && slotEndMs <= schedUpdatedAt) return true;
-    var refNowMs = nowDate ? nowDate.getTime() : Date.now();
-    if (createdAt > 0 && createdAt <= refNowMs && slotEndMs <= createdAt) return true;
-    return false;
+      rng,
+      refNowMs
+    );
   }
 
   // 判断某天某节排课时段是否已打卡（按 course.id 精准匹配，同名不同时段/教室互不串态）
@@ -201,11 +280,11 @@
     return false;
   }
 
-  // 检查当前时刻是否处于「可打卡窗口」（上课时段或课前 10 分钟内）
-  function getActiveCheckinTarget(now, state) {
-    if (!state || !TT.walker) return null;
+  // 检查当前时刻是否处于「可打卡窗口」（上课时段或课前 10 分钟内；支持复用已计算的 walker status）
+  function getActiveCheckinTarget(now, state, precomputedStatus) {
+    if (!state || (!precomputedStatus && !TT.walker)) return null;
     var date = toValidDate(now);
-    var status = TT.walker.getStatus(date, state);
+    var status = precomputedStatus || TT.walker.getStatus(date, state);
     var eligible =
       (status.type === 'in_class' && status.course) ||
       (status.type === 'before_class' && status.course && status.minutesToNext <= 10);
@@ -293,36 +372,299 @@
     return null;
   }
 
-  // 计算单栋课程建筑的成长值、等级、累计到课数与杂草状态
-  function getBuildingGrowth(courseName, state, now) {
-    var nameKey = String(courseName || '').trim();
+  function computePassedSlotKey(courses, courseRangeMap, todayDayIdx, nowMin, refNowMs) {
+    var passedParts = [];
+    var futureCreated = [];
+    for (var i = 0; i < courses.length; i++) {
+      var c = courses[i];
+      if (!c || !c.id) continue;
+      if (c.day === todayDayIdx) {
+        var rng = courseRangeMap[c.id];
+        passedParts.push(rng && nowMin >= rng.endMin ? '1' : '0');
+      }
+      if (c.createdAt > 0 && c.createdAt > refNowMs) {
+        futureCreated.push(i);
+      }
+    }
+    var base = passedParts.join('');
+    return futureCreated.length > 0 ? base + '|f:' + futureCreated.join(',') : base;
+  }
+
+  function sortBuildingDaySlots(list, courseRangeMap) {
+    if (list.length <= 1) return;
+    list.sort(function (a, b) {
+      var ra = courseRangeMap[a.id];
+      var rb = courseRangeMap[b.id];
+      var sa = ra ? ra.startMin : (a.startPeriod || 0) * 60;
+      var sb = rb ? rb.startMin : (b.startPeriod || 0) * 60;
+      if (sa !== sb) return sa - sb;
+      if (a.startPeriod !== b.startPeriod) return a.startPeriod - b.startPeriod;
+      if (a.endPeriod !== b.endPeriod) return a.endPeriod - b.endPeriod;
+      return String(a.id).localeCompare(String(b.id));
+    });
+  }
+
+  // 单趟汇总小镇所有课程建筑的成长状态映射表（无原型链防保留字碰撞；按 stateVersion + dateKey + passedSlotKey 记忆化）
+  function getAllBuildingGrowth(state, now) {
     var date = toValidDate(now);
     var courses = (state && state.courses) || [];
     var periods = (state && state.periods) || [];
     var checkins = (state && state.checkins) || {};
     var makeups = (state && state.makeupCheckins) || {};
+    var sem = state && state.semester ? state.semester : null;
+
+    var todayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+    var todayKey = formatDateKey(todayStart);
+    var todayDayIdx = getDayIndex(todayStart);
+    var nowMin = date.getHours() * 60 + date.getMinutes();
+    var refNowMs = date.getTime();
+    var storeVer = getMatchingStoreVersion(state);
+    var courseRangeMap = buildCourseRangeMap(courses, periods);
+    var cacheKey = '';
+
+    if (storeVer !== -1) {
+      var passedSlotKey = computePassedSlotKey(courses, courseRangeMap, todayDayIdx, nowMin, refNowMs);
+      cacheKey = storeVer + '|' + todayKey + '|' + passedSlotKey;
+      if (allGrowthCacheValue && allGrowthCacheKey === cacheKey) {
+        return allGrowthCacheValue;
+      }
+    }
+
+    var result = Object.create(null);
+    if (courses.length === 0) {
+      if (storeVer !== -1) {
+        allGrowthCacheKey = cacheKey;
+        allGrowthCacheValue = result;
+      }
+      return result;
+    }
+
+    // 1. 单趟构建 courseMap、按建筑名分桶并按星期预排序
+    var courseMap = Object.create(null);
+    var buildingList = [];
+    var buildingByName = Object.create(null);
+
+    for (var i = 0; i < courses.length; i++) {
+      var c = courses[i];
+      if (!c) continue;
+      if (c.id) courseMap[c.id] = c;
+      if (!c.name) continue;
+      var nameKey = c.name.trim();
+      if (!nameKey) continue;
+      var bRec = buildingByName[nameKey];
+      if (!bRec) {
+        bRec = {
+          courseName: nameKey,
+          points: 0,
+          attendCount: 0,
+          makeupCount: 0,
+          consecutiveMisses: 0,
+          slotsByDay: [null, [], [], [], [], [], [], []]
+        };
+        buildingByName[nameKey] = bRec;
+        buildingList.push(bRec);
+      }
+      if (c.day >= 1 && c.day <= 7) {
+        bRec.slotsByDay[c.day].push(c);
+      }
+    }
+
+    for (var bi = 0; bi < buildingList.length; bi++) {
+      var bDays = buildingList[bi].slotsByDay;
+      for (var dIdx = 1; dIdx <= 7; dIdx++) {
+        sortBuildingDaySlots(bDays[dIdx], courseRangeMap);
+      }
+    }
+
+    // 2. 单次排序 checkins 日期键，一趟累加全部建筑积分/到课数并顺带定位最早有效打卡日
+    var dateKeys = Object.keys(checkins).sort();
+    var earliestCheckin = null;
+
+    for (var k = 0; k < dateKeys.length; k++) {
+      var dk = dateKeys[k];
+      var dayIds = checkins[dk];
+      if (!Array.isArray(dayIds) || dayIds.length === 0) continue;
+      var makeupIds = makeups[dk];
+      var hasMakeups = Array.isArray(makeupIds) && makeupIds.length > 0;
+      var seenIds = Object.create(null);
+
+      for (var j = 0; j < dayIds.length; j++) {
+        var cid = dayIds[j];
+        if (!cid) continue;
+        var courseObj = courseMap[cid];
+        if (!courseObj) continue;
+        if (!earliestCheckin) {
+          var parsedEarliest = parseDateKey(dk);
+          if (parsedEarliest) earliestCheckin = parsedEarliest;
+        }
+        if (seenIds[cid]) continue;
+        var cName = courseObj.name ? courseObj.name.trim() : '';
+        var targetB = cName ? buildingByName[cName] : null;
+        if (!targetB) continue;
+        seenIds[cid] = true;
+        targetB.attendCount += 1;
+        if (hasMakeups && makeupIds.indexOf(cid) !== -1) {
+          targetB.makeupCount += 1;
+          targetB.points += POINTS_MAKEUP;
+        } else {
+          targetB.points += POINTS_NORMAL;
+        }
+      }
+    }
+
+    // 3. 共享最多 29 天的日期/周次/打卡查询表，统一计算所有建筑连续缺勤数
+    if (earliestCheckin && earliestCheckin <= todayStart) {
+      var minLookback = addDays(todayStart, -28);
+      var scanStart = earliestCheckin < minLookback ? minLookback : earliestCheckin;
+      var daysTable = [];
+      var todayMs = todayStart.getTime();
+
+      for (var cur = new Date(scanStart.getTime()); cur <= todayStart; cur = addDays(cur, 1)) {
+        var curKey = formatDateKey(cur);
+        var weekInfo = getWeekMetaForDate(cur, sem);
+        var dayList = checkins[curKey];
+        var checkedIds = null;
+        var checkedNames = null;
+        if (Array.isArray(dayList) && dayList.length > 0) {
+          checkedIds = Object.create(null);
+          checkedNames = Object.create(null);
+          for (var di = 0; di < dayList.length; di++) {
+            var dcid = dayList[di];
+            if (!dcid) continue;
+            checkedIds[dcid] = true;
+            var dcObj = courseMap[dcid];
+            if (dcObj && dcObj.name) {
+              var dcn = dcObj.name.trim();
+              if (dcn) checkedNames[dcn] = true;
+            }
+          }
+        }
+        daysTable.push({
+          year: cur.getFullYear(),
+          month: cur.getMonth(),
+          day: cur.getDate(),
+          dayIdx: getDayIndex(cur),
+          isToday: cur.getTime() === todayMs,
+          inRange: Boolean(weekInfo.inRange),
+          rawWeek: weekInfo.rawWeek,
+          checkedIds: checkedIds,
+          checkedNames: checkedNames
+        });
+      }
+
+      var hasStore = Boolean(TT.store);
+      for (var bIdx = 0; bIdx < buildingList.length; bIdx++) {
+        var bItem = buildingList[bIdx];
+        var misses = 0;
+
+        for (var dt = 0; dt < daysTable.length; dt++) {
+          var dayEntry = daysTable[dt];
+          var candSlots = bItem.slotsByDay[dayEntry.dayIdx];
+          var hasActiveSlot = false;
+
+          if (candSlots.length > 0 && dayEntry.inRange) {
+            for (var s = 0; s < candSlots.length; s++) {
+              var slot = candSlots[s];
+              if (hasStore && !TT.store.isCourseActiveInWeek(slot, dayEntry.rawWeek)) continue;
+              hasActiveSlot = true;
+
+              if (dayEntry.checkedIds && dayEntry.checkedIds[slot.id]) {
+                misses = 0;
+                continue;
+              }
+              var rng = courseRangeMap[slot.id];
+              if (isSlotBeforeCourseCreationFast(slot, dayEntry.year, dayEntry.month, dayEntry.day, rng, refNowMs)) {
+                continue;
+              }
+              if (!dayEntry.isToday) {
+                misses += 1;
+                continue;
+              }
+              if (rng && nowMin >= rng.endMin) {
+                misses += 1;
+              }
+            }
+          }
+
+          if (!hasActiveSlot) {
+            if (dayEntry.checkedNames && dayEntry.checkedNames[bItem.courseName]) {
+              misses = 0;
+            }
+          }
+        }
+        bItem.consecutiveMisses = misses;
+      }
+    }
+
+    for (var r = 0; r < buildingList.length; r++) {
+      var rec = buildingList[r];
+      var hasWeeds = rec.consecutiveMisses >= 2;
+      result[rec.courseName] = {
+        courseName: rec.courseName,
+        points: rec.points,
+        attendCount: rec.attendCount,
+        makeupCount: rec.makeupCount,
+        levelInfo: getLevelInfo(rec.points),
+        consecutiveMisses: rec.consecutiveMisses,
+        hasWeeds: hasWeeds,
+        gentleNote: hasWeeds ? '它有点想你了，下次到课就会重新焕发光彩哦' : ''
+      };
+    }
+
+    if (storeVer !== -1) {
+      allGrowthCacheKey = cacheKey;
+      allGrowthCacheValue = result;
+    }
+    return result;
+  }
+
+  // 计算单栋课程建筑的成长值、等级、累计到课数与杂草状态（命中全量缓存时 O(1) 返回）
+  function getBuildingGrowth(courseName, state, now) {
+    var nameKey = String(courseName || '').trim();
+    if (nameKey && getMatchingStoreVersion(state) !== -1) {
+      var allMap = getAllBuildingGrowth(state, now);
+      if (allMap[nameKey]) {
+        return allMap[nameKey];
+      }
+    }
+
+    var date = toValidDate(now);
+    var courses = (state && state.courses) || [];
+    var periods = (state && state.periods) || [];
+    var checkins = (state && state.checkins) || {};
+    var makeups = (state && state.makeupCheckins) || {};
+    var sem = state && state.semester ? state.semester : null;
     var courseMap = buildCourseMap(courses);
+    var courseRangeMap = buildCourseRangeMap(courses, periods);
 
     // 1. 累计成长值与到课次数（同名课程聚合到同一栋教学楼，同日不同排课时段按 courseId 各自独立计分）
     var points = 0;
     var attendCount = 0;
     var makeupCount = 0;
     var dateKeys = Object.keys(checkins).sort();
+    var earliestCheckin = null;
 
     for (var i = 0; i < dateKeys.length; i++) {
       var dk = dateKeys[i];
       var dayIds = checkins[dk] || [];
       var makeupIds = makeups[dk] || [];
+      var hasMakeups = makeupIds.length > 0;
       var seenIds = Object.create(null);
 
       for (var j = 0; j < dayIds.length; j++) {
         var cid = dayIds[j];
-        if (!cid || seenIds[cid]) continue;
+        if (!cid) continue;
         var c = courseMap[cid];
-        if (c && c.name && c.name.trim() === nameKey) {
+        if (!c) continue;
+        if (!earliestCheckin) {
+          var parsedFirst = parseDateKey(dk);
+          if (parsedFirst) earliestCheckin = parsedFirst;
+        }
+        if (seenIds[cid]) continue;
+        if (c.name && c.name.trim() === nameKey) {
           seenIds[cid] = true;
           attendCount += 1;
-          if (makeupIds.indexOf(cid) !== -1) {
+          if (hasMakeups && makeupIds.indexOf(cid) !== -1) {
             makeupCount += 1;
             points += POINTS_MAKEUP;
           } else {
@@ -333,62 +675,63 @@
     }
 
     // 2. 连续缺勤检测（从未打卡的新用户不生杂草；仅从首次有效打卡日起算，最多回看 28 天；按每节排课时段顺次判定）
-    var matchingSlots = courses.filter(function (c) {
-      return c && c.name && c.name.trim() === nameKey;
-    });
+    var slotsByDay = [null, [], [], [], [], [], [], []];
+    var matchCount = 0;
+    for (var ci = 0; ci < courses.length; ci++) {
+      var mc = courses[ci];
+      if (mc && mc.name && mc.name.trim() === nameKey && mc.day >= 1 && mc.day <= 7) {
+        slotsByDay[mc.day].push(mc);
+        matchCount += 1;
+      }
+    }
+    for (var wd = 1; wd <= 7; wd++) {
+      sortBuildingDaySlots(slotsByDay[wd], courseRangeMap);
+    }
 
     var todayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
     var nowMin = date.getHours() * 60 + date.getMinutes();
-    var earliestCheckin = getEarliestCheckinDate(state, courseMap);
+    var refNowMs = date.getTime();
     var minLookback = addDays(todayStart, -28);
+    var hasStore = Boolean(TT.store);
 
     var consecutiveMisses = 0;
-    if (matchingSlots.length > 0 && earliestCheckin) {
+    if (matchCount > 0 && earliestCheckin && earliestCheckin <= todayStart) {
       var scanStart = earliestCheckin < minLookback ? minLookback : earliestCheckin;
+      var todayMs = todayStart.getTime();
       for (var cur = new Date(scanStart.getTime()); cur <= todayStart; cur = addDays(cur, 1)) {
         var curKey = formatDateKey(cur);
         var curDayIdx = getDayIndex(cur);
-        var isToday = cur.getTime() === todayStart.getTime();
+        var isToday = cur.getTime() === todayMs;
+        var candSlots = slotsByDay[curDayIdx];
+        var hasActiveSlot = false;
 
-        var daySlots = [];
-        for (var s = 0; s < matchingSlots.length; s++) {
-          if (matchingSlots[s].day !== curDayIdx) continue;
-          if (!isCourseActiveOnDate(matchingSlots[s], cur, state)) continue;
-          daySlots.push(matchingSlots[s]);
+        if (candSlots.length > 0) {
+          var weekInfo = getWeekMetaForDate(cur, sem);
+          if (weekInfo.inRange) {
+            for (var ds = 0; ds < candSlots.length; ds++) {
+              var slot = candSlots[ds];
+              if (hasStore && !TT.store.isCourseActiveInWeek(slot, weekInfo.rawWeek)) continue;
+              hasActiveSlot = true;
+              if (hasCourseSlotCheckinOnDate(state, curKey, slot.id)) {
+                consecutiveMisses = 0;
+                continue;
+              }
+              var rng = courseRangeMap[slot.id];
+              if (isSlotBeforeCourseCreationFast(slot, cur.getFullYear(), cur.getMonth(), cur.getDate(), rng, refNowMs)) continue;
+              if (!isToday) {
+                consecutiveMisses += 1;
+                continue;
+              }
+              if (rng && nowMin >= rng.endMin) {
+                consecutiveMisses += 1;
+              }
+            }
+          }
         }
 
-        if (daySlots.length === 0) {
+        if (!hasActiveSlot) {
           if (hasCourseNameCheckinOnDate(state, courseMap, curKey, nameKey)) {
             consecutiveMisses = 0;
-          }
-          continue;
-        }
-
-        daySlots.sort(function (a, b) {
-          var ra = getCourseRange(a, periods);
-          var rb = getCourseRange(b, periods);
-          var sa = ra ? ra.startMin : (a.startPeriod || 0) * 60;
-          var sb = rb ? rb.startMin : (b.startPeriod || 0) * 60;
-          if (sa !== sb) return sa - sb;
-          if (a.startPeriod !== b.startPeriod) return a.startPeriod - b.startPeriod;
-          if (a.endPeriod !== b.endPeriod) return a.endPeriod - b.endPeriod;
-          return String(a.id).localeCompare(String(b.id));
-        });
-
-        for (var ds = 0; ds < daySlots.length; ds++) {
-          var slot = daySlots[ds];
-          if (hasCourseSlotCheckinOnDate(state, curKey, slot.id)) {
-            consecutiveMisses = 0;
-            continue;
-          }
-          if (isSlotBeforeCourseCreation(slot, cur, periods, date)) continue;
-          if (!isToday) {
-            consecutiveMisses += 1;
-            continue;
-          }
-          var rng = getCourseRange(slot, periods);
-          if (rng && nowMin >= rng.endMin) {
-            consecutiveMisses += 1;
           }
         }
       }
@@ -407,20 +750,6 @@
     };
   }
 
-  // 汇总小镇所有课程建筑的成长状态映射表（无原型链防 constructor 等保留字碰撞）
-  function getAllBuildingGrowth(state, now) {
-    var result = Object.create(null);
-    var courses = (state && state.courses) || [];
-    for (var i = 0; i < courses.length; i++) {
-      var c = courses[i];
-      if (!c || !c.name) continue;
-      var key = c.name.trim();
-      if (!key || result[key]) continue;
-      result[key] = getBuildingGrowth(key, state, now);
-    }
-    return result;
-  }
-
   // 计算本周天气（按本周已结束课程的到课打卡率：>=80% 晴，50-79% 多云，<50% 小雨，无课默认晴）
   function getWeeklyWeather(now, state) {
     var date = toValidDate(now);
@@ -431,8 +760,27 @@
     }
 
     var todayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 0, 0, 0, 0);
+    var todayMs = todayStart.getTime();
     var nowMin = date.getHours() * 60 + date.getMinutes();
+    var refNowMs = date.getTime();
     var weekMon = getWeekMonday(date);
+    var sem = state && state.semester ? state.semester : null;
+    var weekMeta = getWeekMetaForDate(weekMon, sem);
+    if (!weekMeta.inRange) {
+      return { type: 'sunny', label: '晴天', icon: '☀️', rate: null, attended: 0, totalEnded: 0 };
+    }
+
+    var courseRangeMap = buildCourseRangeMap(courses, periods);
+    var hasStore = Boolean(TT.store);
+    var slotsByDay = [null, [], [], [], [], [], [], []];
+    for (var ci = 0; ci < courses.length; ci++) {
+      var cc = courses[ci];
+      if (cc && cc.id && cc.name && cc.day >= 1 && cc.day <= 7) {
+        if (!hasStore || TT.store.isCourseActiveInWeek(cc, weekMeta.rawWeek)) {
+          slotsByDay[cc.day].push(cc);
+        }
+      }
+    }
 
     var totalEnded = 0;
     var attended = 0;
@@ -440,21 +788,21 @@
     for (var cur = new Date(weekMon.getTime()); cur <= todayStart; cur = addDays(cur, 1)) {
       var curKey = formatDateKey(cur);
       var curDayIdx = getDayIndex(cur);
-      var isToday = cur.getTime() === todayStart.getTime();
+      var isToday = cur.getTime() === todayMs;
+      var dayCourses = slotsByDay[curDayIdx];
+      if (dayCourses.length === 0) continue;
 
       // 按每日实际有效排课时段（course.id）逐节统计到课率，排除课程创建/改排课前已结束且未打卡的历史时段
-      for (var i = 0; i < courses.length; i++) {
-        var c = courses[i];
-        if (!c || !c.id || !c.name || c.day !== curDayIdx) continue;
-        if (!isCourseActiveOnDate(c, cur, state)) continue;
+      for (var i = 0; i < dayCourses.length; i++) {
+        var c = dayCourses[i];
         var checkedSlot = hasCourseSlotCheckinOnDate(state, curKey, c.id);
-        if (isSlotBeforeCourseCreation(c, cur, periods, date) && !checkedSlot) {
+        var rng = courseRangeMap[c.id];
+        if (isSlotBeforeCourseCreationFast(c, cur.getFullYear(), cur.getMonth(), cur.getDate(), rng, refNowMs) && !checkedSlot) {
           continue;
         }
 
         var ended = !isToday;
         if (isToday) {
-          var rng = getCourseRange(c, periods);
           ended = Boolean(rng && nowMin >= rng.endMin);
         }
 
@@ -512,13 +860,26 @@
   }
 
   // 统计达成「全勤一周」的自然周数量（任一自然周内该周实际有效的全部排课时段均完成打卡，兼容单双周与周次范围）
-  function countFullWeeks(state, now) {
+  function countFullWeeks(state, now, precomputedRangeMap) {
     var courses = (state && state.courses) || [];
     if (courses.length === 0) return { count: 0, bestAttended: 0, bestTotal: 0 };
 
     var periods = (state && state.periods) || [];
+    var sem = state && state.semester ? state.semester : null;
     var nowDate = toValidDate(now);
+    var refNowMs = nowDate.getTime();
     var checkins = state.checkins || {};
+    var courseRangeMap = precomputedRangeMap || buildCourseRangeMap(courses, periods);
+    var hasStore = Boolean(TT.store);
+
+    var slotsByDay = [null, [], [], [], [], [], [], []];
+    for (var ci = 0; ci < courses.length; ci++) {
+      var cc = courses[ci];
+      if (cc && cc.id && cc.name && cc.day >= 1 && cc.day <= 7) {
+        slotsByDay[cc.day].push(cc);
+      }
+    }
+
     var candidateMondays = Object.create(null);
     var curMon = getWeekMonday(nowDate);
     candidateMondays[formatDateKey(curMon)] = curMon;
@@ -538,30 +899,37 @@
     var monKeys = Object.keys(candidateMondays);
     for (var m = 0; m < monKeys.length; m++) {
       var weekStart = candidateMondays[monKeys[m]];
+      var monMeta = getWeekMetaForDate(weekStart, sem);
+      if (!monMeta.inRange) continue;
+
       var weekExpected = 0;
       var weekAttended = 0;
 
       for (var offset = 0; offset < 7; offset++) {
-        var dayDate = addDays(weekStart, offset);
-        var dayKey = formatDateKey(dayDate);
         var dayIdx = offset + 1;
-        var expectedIds = [];
+        var dayCandidates = slotsByDay[dayIdx];
+        if (dayCandidates.length === 0) continue;
 
-        for (var i = 0; i < courses.length; i++) {
-          var c = courses[i];
-          if (!c || !c.id || !c.name || c.day !== dayIdx) continue;
-          if (!isCourseActiveOnDate(c, dayDate, state)) continue;
-          if (isSlotBeforeCourseCreation(c, dayDate, periods, nowDate) && !hasCourseSlotCheckinOnDate(state, dayKey, c.id)) {
+        var dayDate = offset === 0 ? weekStart : addDays(weekStart, offset);
+        var dayKey = formatDateKey(dayDate);
+        var dayY = dayDate.getFullYear();
+        var dayM = dayDate.getMonth();
+        var dayD = dayDate.getDate();
+        var dayCheckList = checkins[dayKey];
+        var hasDayCheck = Array.isArray(dayCheckList) && dayCheckList.length > 0;
+        var seenExpected = Object.create(null);
+
+        for (var i = 0; i < dayCandidates.length; i++) {
+          var c = dayCandidates[i];
+          if (seenExpected[c.id]) continue;
+          if (hasStore && !TT.store.isCourseActiveInWeek(c, monMeta.rawWeek)) continue;
+          var isChecked = hasDayCheck && dayCheckList.indexOf(c.id) !== -1;
+          if (!isChecked && isSlotBeforeCourseCreationFast(c, dayY, dayM, dayD, courseRangeMap[c.id], refNowMs)) {
             continue;
           }
-          if (expectedIds.indexOf(c.id) === -1) {
-            expectedIds.push(c.id);
-          }
-        }
-
-        weekExpected += expectedIds.length;
-        for (var e = 0; e < expectedIds.length; e++) {
-          if (hasCourseSlotCheckinOnDate(state, dayKey, expectedIds[e])) {
+          seenExpected[c.id] = true;
+          weekExpected += 1;
+          if (isChecked) {
             weekAttended += 1;
           }
         }
@@ -652,9 +1020,18 @@
     };
   }
 
-  // 评估 15 枚可升级成长勋章（4 阶：铜牌 Lv1 / 银牌 Lv2 / 金牌 Lv3 / 璀璨 MAX；多学期存档时跨学期累计保留进度）
+  // 评估 15 枚可升级成长勋章（4 阶：铜牌 Lv1 / 银牌 Lv2 / 金牌 Lv3 / 璀璨 MAX；多学期存档时跨学期累计保留进度；按 stateVersion + dateKey 记忆化）
   function getBadges(state, now) {
     var safeState = state || { courses: [], periods: [], checkins: {}, makeupCheckins: {} };
+    var nowDate = toValidDate(now);
+    var refNowMs = nowDate.getTime();
+    var dateKey = formatDateKey(nowDate);
+    var storeVer = getMatchingStoreVersion(state);
+    var cacheKey = storeVer !== -1 ? storeVer + '|' + dateKey : '';
+    if (cacheKey && badgesCacheValue && badgesCacheKey === cacheKey) {
+      return badgesCacheValue.slice();
+    }
+
     var termStates = [];
     if (Array.isArray(safeState.terms) && safeState.terms.length > 0) {
       for (var ti = 0; ti < safeState.terms.length; ti++) {
@@ -691,6 +1068,7 @@
     var uniqueCourseNames = Object.create(null);
     var uniqueCourseCount = 0;
     var totalBuildingUpgrades = 0;
+    var hasFutureCreatedCourse = false;
 
     for (var ts = 0; ts < termStates.length; ts++) {
       var tState = termStates[ts];
@@ -699,12 +1077,16 @@
       var checkins = tState.checkins;
       var makeupCheckins = tState.makeupCheckins;
       var courseMap = buildCourseMap(courses);
+      var courseRangeMap = buildCourseRangeMap(courses, periods);
+      var termBuildingPoints = Object.create(null);
 
       var dateKeys = Object.keys(checkins);
       for (var i = 0; i < dateKeys.length; i++) {
         var dk = dateKeys[i];
         var dayIds = checkins[dk] || [];
         var dayMakeups = makeupCheckins[dk] || [];
+        var hasDayMakeups = dayMakeups.length > 0;
+        var seenIds = Object.create(null);
         for (var j = 0; j < dayIds.length; j++) {
           var cid = dayIds[j];
           var c = courseMap[cid];
@@ -713,18 +1095,28 @@
           if (!mergedCheckins[dk]) mergedCheckins[dk] = [];
           if (mergedCheckins[dk].indexOf(cid) === -1) mergedCheckins[dk].push(cid);
           mergedCourseMap[cid] = c;
-          if (dayMakeups.indexOf(cid) === -1) {
+          var isMakeup = hasDayMakeups && dayMakeups.indexOf(cid) !== -1;
+          if (!isMakeup) {
             onTimeCheckins += 1;
           }
-          var rng = getCourseRange(c, periods);
+          var rng = courseRangeMap[cid];
           var isEightAM = rng ? rng.startMin <= 8 * 60 + 10 : c.startPeriod === 1;
           var isEvening = rng ? rng.startMin >= 18 * 60 : c.startPeriod >= 9;
           if (isEightAM) earlyBirdCount += 1;
           if (isEvening) nightOwlCount += 1;
+
+          // 按日 courseId 去重累加同名建筑成长值（与 getBuildingGrowth 计分规则严格一致）
+          if (cid && !seenIds[cid]) {
+            seenIds[cid] = true;
+            var bName = c.name ? c.name.trim() : '';
+            if (bName) {
+              termBuildingPoints[bName] = (termBuildingPoints[bName] || 0) + (isMakeup ? POINTS_MAKEUP : POINTS_NORMAL);
+            }
+          }
         }
       }
 
-      var fw = countFullWeeks(tState, now);
+      var fw = countFullWeeks(tState, nowDate, courseRangeMap);
       totalFullWeeks += fw.count;
       if (fw.bestAttended > bestFullAttended || (fw.bestAttended === bestFullAttended && fw.bestTotal > bestFullTotal)) {
         bestFullAttended = fw.bestAttended;
@@ -732,6 +1124,9 @@
       }
 
       for (var ci = 0; ci < courses.length; ci++) {
+        if (courses[ci] && courses[ci].createdAt > refNowMs) {
+          hasFutureCreatedCourse = true;
+        }
         var cn = courses[ci] && courses[ci].name ? courses[ci].name.trim() : '';
         if (cn && !uniqueCourseNames[cn]) {
           uniqueCourseNames[cn] = true;
@@ -739,10 +1134,9 @@
         }
       }
 
-      var allGrowth = getAllBuildingGrowth(tState, now);
-      var bNames = Object.keys(allGrowth);
+      var bNames = Object.keys(termBuildingPoints);
       for (var b = 0; b < bNames.length; b++) {
-        var lv = allGrowth[bNames[b]].levelInfo.level;
+        var lv = getLevelInfo(termBuildingPoints[bNames[b]]).level;
         if (lv > 1) totalBuildingUpgrades += (lv - 1);
       }
     }
@@ -778,7 +1172,7 @@
     var decoCount = Array.isArray(safeState.decorations) ? safeState.decorations.length : 0;
     var canteenSpins = Math.max(0, Math.floor(Number(safeState.canteenSpins) || 0));
 
-    return [
+    var badges = [
       buildTieredBadge({
         id: 'first_checkin',
         name: '到课新星',
@@ -940,6 +1334,13 @@
         thresholds: [1, 5, 15, 35]
       })
     ];
+
+    if (cacheKey && !hasFutureCreatedCourse) {
+      badgesCacheKey = cacheKey;
+      badgesCacheValue = badges;
+      return badges.slice();
+    }
+    return badges;
   }
 
   function diffBadgeUpgrades(beforeBadges, afterBadges) {
@@ -966,7 +1367,7 @@
   function performCheckin(courseId, now, isMakeup) {
     var date = toValidDate(now);
     var dateKey = formatDateKey(date);
-    var beforeState = TT.store.getStateSnapshot();
+    var beforeState = typeof TT.store.getStateRef === 'function' ? TT.store.getStateRef() : TT.store.getStateSnapshot();
     var targetCourse = null;
     for (var i = 0; i < beforeState.courses.length; i++) {
       if (beforeState.courses[i].id === courseId) {
@@ -998,7 +1399,7 @@
     var res = TT.store.recordCheckin(dateKey, courseId, actualIsMakeup);
     if (!res.ok) return res;
 
-    var afterState = TT.store.getStateSnapshot();
+    var afterState = typeof TT.store.getStateRef === 'function' ? TT.store.getStateRef() : TT.store.getStateSnapshot();
     var afterGrowth = getBuildingGrowth(courseName, afterState, date);
     var afterBadges = getBadges(afterState, date);
     var badgeDiff = diffBadgeUpgrades(beforeBadges, afterBadges);

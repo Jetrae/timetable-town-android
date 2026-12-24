@@ -4,6 +4,20 @@
 
 > 记录课表小镇（Timetable Town）Android 独立版自 `v2.0.0` 起的完整演进历史。
 
+## [v2.2.2] - 2026-12-24
+### Changed
+- **数据层只读缓存、单趟成长统计与批量写入 (`src/js/store.js`、`src/js/growth.js`、`src/js/walker.js`、`src/js/campus.js`)**：新增单调版本号 `getStateVersion()`、只读缓存 `getStateRef()`、轻量化 `getTermMeta()`/`getActiveTermMeta()`/`getAdjacentTermMeta()`、可重入 `batch(fn)`、批量通知标记 `markHomeworksNotifiedBatch()` 及 `getNextHomeworkAlertMs()`，缓存 `semester.startDate` 消除频繁日期字符串解析；重构 `getAllBuildingGrowth` 为单趟计算并按 `(stateVersion, dateKey, passedSlotKey)` 记忆化，`getBadges` 改为直算去重并移除内层重复成长计算；优化 `walker.getStatus` 未来课次推算与早停；自习结算与装饰购买/回收改为 `batch` 单次落盘，食堂转盘改为离屏圆盘缓存逐帧旋转。
+- **像素小镇 7Hz 离屏节流、按需海报编码与离线导入防 OOM (`src/js/town.js`、`src/js/share.js`、`src/js/io.js`)**：预计算建筑色板并导出 `getCachedLayout`，将 `320×240` 地表离屏缓存重绘节流至 ~7Hz（交互/升级/切换/海报直通），保持 HD 小人与双层斜雨滴原生帧率（以 `globalAlpha` 消除逐帧字符串分配），装饰缩略图改用共享离屏画布缓存 PNG Data URL；海报预览支持 `previewScale: 0.5`（`540×720`）异步绘制并在保存/分享时按需渲染 `1080×1440` + 异步 `canvasToBlob`；离线解析器新增 25MB 文件上限、ZIP 按需过滤解压与 20MB 膨胀上限、跳过 PDF 二进制图片/字体流、缓存 `/ToUnicode` CMap、按页让出主线程及异常表格跨行/跨列防爆夹紧。
+- **Keep-Alive 三视图、零强制回流翻周与 GPU 合成动效 (`src/index.html`、`src/js/app.js`、`src/js/timetable.js`、`src/js/pickers.js`、`src/css/style.css`)**：将 11 个脚本改为 `<head>` 内按序 `defer` 并行加载，引入 `#tt-star` 内联 SVG 符号复用并将 `#poster-canvas` 初始尺寸设为 `0×0`；主内容区改为持久挂载的 `#pane-week`/`#pane-today`/`#pane-town` 三视图按需脏刷新；冷启动延后非关键通知排程与勋章基线并在首绘后立即隐藏启动屏；弹窗打开、离开小镇或 App 退后台时暂停小镇 `rAF` 与计时器并立即冲刷备份；周视图翻周复用持久网格外壳 + 单点委托 + `touchstart` 缓存几何尺寸 + `rAF` 合批位移，彻底消除帧 0 强制同步回流；今日视图支持 30 秒原地轻量刷新 `refreshTodayDynamic`；6 类像素选择器延迟挂载、日历复用 42 格并优化下拉关闭手感；进度条切换至 `transform: scaleX(...)`，桌面 `:hover` 统一包裹 `@media (hover: hover)`，补充 `contain: layout style`、`content-visibility: auto` 与 `overscroll-behavior`。
+- **原生桥接防通知风暴、异步相册写入与 APK 资源瘦身 (`src/js/native.js`、`capacitor.config.json`、`android/app/src/main/java/com/timetabletown/app/MediaStorePlugin.java`、`android/app/build.gradle`、`android/app/src/main/res/raw/keep.xml`)**：本地通知通道会话缓存、双 FNV 签名持久化去重（`ttown.notif_sig.class` / `ttown.notif_sig.item`）与 250ms 串行队列防抖；`Preferences` 双写备份 350ms 合批去重并在退后台/`pagehide` 立即冲刷；触感 `selection` 映射为 `LIGHT` 震动 + 30ms 节流；`MediaStorePlugin` 将 Base64 解码与 `ContentResolver` 写入移至单线程 `ExecutorService` 后台执行并在出错时清理残留 `IS_PENDING` 记录；关闭未使用的 `CapacitorCookies`/`CapacitorHttp`；Release 构建启用 `shrinkResources true` 并通过 `keep.xml` 保护通知与启动屏 Drawable（正式包体积缩减至 1.18 MB）。
+
+### Fixed
+- **事项弹窗快捷时间胶囊误操作操场输入 (`src/js/app.js`)**：将 `dom.runChipBtns` 选择器收窄至 `#playground-modal .run-chip-btn`，修复点击作业/记要/备注弹窗时间快捷胶囊时误清空并聚焦隐藏 `#run-km-input` 的问题。
+- **建筑详情弹窗未声明变量 `visiting` 隐患 (`src/js/app.js`)**：移除 `openBuildingModal` 中残留的未声明 `visiting` 条件分支，避免触发 `ReferenceError` 并维持小镇建筑卡只读约束。
+
+### Removed
+- **清理废弃历史样式与重复暗色媒体块 (`src/css/style.css`)**：移除已下线演示与旧控件的残留样式（`.sim-time-*`、`.visit-banner*`、`.demo-town*`、`.onboarding-*`、`.story-*`、`.duration-btn`、`.form-select*` 等），并将 3 处 `@media (prefers-color-scheme: dark)` 合并为 1 处（净减约 400 行）。
+
 ## [v2.2.1] - 2026-12-23
 ### Fixed
 - **同日同名不同时段/教室课程打卡串态与只加一次积分 (`src/js/store.js`、`src/js/growth.js`、`src/js/app.js`)**：将同日打卡去重与状态查询由按课程名合并改为严格按排课时段 `courseId` 精准匹配，修复同日同名两节课（如理论课与不同教室实验课）点一节打卡导致两节同时显示已打卡的问题；解除 `getBuildingGrowth` 同日同名仅计一次分的限制，确保各时段打卡均独立累加成长值（`+10`/`+5`）与到课数，并同步统一周天气、全勤周、连续缺勤判定及连堂课前 10 分钟状态栏自动衔接。

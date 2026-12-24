@@ -2,8 +2,11 @@
   'use strict';
 
   var BACKUP_KEY = 'ttown_backup_v1';
+  var BACKUP_DEBOUNCE_MS = 350;
   var REMINDER_PREF_KEY = 'ttown.reminders.enabled';
   var EXACT_PROMPTED_KEY = 'ttown.exact_alarm.prompted';
+  var CLASS_SIG_KEY = 'ttown.notif_sig.class';
+  var ITEM_SIG_KEY = 'ttown.notif_sig.item';
   var REMINDER_CHANNEL_ID = 'ttown_class_reminder';
   var ITEM_CHANNEL_ID = 'ttown_item_reminder';
   var CLASS_ID_MIN = 1000;
@@ -12,6 +15,27 @@
   var ITEM_ID_MAX = 29999;
   var IMMEDIATE_ID_BASE = 30000;
   var DAY_MS = 24 * 60 * 60 * 1000;
+  var HAPTIC_THROTTLE_MS = 30;
+  var REMINDER_DEBOUNCE_MS = 250;
+
+  var lastHapticAt = 0;
+  var lastStatusBarDark = null;
+  var splashHidden = false;
+
+  var lastBackedUpJson = null;
+  var pendingBackupJson = null;
+  var backupTimerId = null;
+
+  var lifecycleListeners = [];
+  var nativeLifecycleBound = false;
+  var lastLifecycleActive = null;
+
+  var createdChannels = Object.create(null);
+  var reminderQueue = Promise.resolve();
+  var reminderDebouncers = {
+    class: { timerId: null, waiters: [], latestState: null, forcePrompt: false, force: false },
+    item: { timerId: null, waiters: [], latestState: null, forcePrompt: false, force: false }
+  };
 
   function getCapacitor() {
     return typeof window !== 'undefined' && window.Capacitor ? window.Capacitor : null;
@@ -32,22 +56,22 @@
     if (!isNative()) return;
     var Haptics = getPlugins().Haptics;
     if (!Haptics) return;
+    var now = Date.now();
+    if (now - lastHapticAt < HAPTIC_THROTTLE_MS) return;
+    lastHapticAt = now;
     try {
       if (kind === 'success' || kind === 'warning' || kind === 'error') {
         var map = { success: 'SUCCESS', warning: 'WARNING', error: 'ERROR' };
         if (typeof Haptics.notification === 'function') {
-          Haptics.notification({ type: map[kind] }).catch(function () {});
-        }
-      } else if (kind === 'selection') {
-        if (typeof Haptics.selectionChanged === 'function') {
-          Haptics.selectionChanged().catch(function () {});
-        } else if (typeof Haptics.impact === 'function') {
-          Haptics.impact({ style: 'LIGHT' }).catch(function () {});
+          var pNotif = Haptics.notification({ type: map[kind] });
+          if (pNotif && typeof pNotif.catch === 'function') pNotif.catch(function () {});
         }
       } else {
+        // Android 上 Haptics.selectionChanged() 未调 selectionStart() 会 100% no-op，统一映射为 LIGHT impact
         var style = kind === 'medium' ? 'MEDIUM' : 'LIGHT';
         if (typeof Haptics.impact === 'function') {
-          Haptics.impact({ style: style }).catch(function () {});
+          var pImpact = Haptics.impact({ style: style });
+          if (pImpact && typeof pImpact.catch === 'function') pImpact.catch(function () {});
         }
       }
     } catch (err) {
@@ -55,18 +79,37 @@
     }
   }
 
-  // ==================== 系统状态栏明暗适配 ====================
+  // ==================== 系统状态栏明暗适配 & 启动屏 ====================
   function syncStatusBar(isDark) {
     if (!isNative()) return;
+    var nextDark = Boolean(isDark);
+    if (lastStatusBarDark === nextDark) return;
     var StatusBar = getPlugins().StatusBar;
     if (!StatusBar) return;
+    lastStatusBarDark = nextDark;
     try {
       if (typeof StatusBar.setStyle === 'function') {
         // Capacitor StatusBar: LIGHT = 浅色背景配深色文字图标；DARK = 深色背景配浅色文字图标
-        StatusBar.setStyle({ style: isDark ? 'DARK' : 'LIGHT' }).catch(function () {});
+        var pStyle = StatusBar.setStyle({ style: nextDark ? 'DARK' : 'LIGHT' });
+        if (pStyle && typeof pStyle.catch === 'function') pStyle.catch(function () {});
       }
       if (typeof StatusBar.setBackgroundColor === 'function') {
-        StatusBar.setBackgroundColor({ color: isDark ? '#161d2e' : '#fdf6e3' }).catch(function () {});
+        var pBg = StatusBar.setBackgroundColor({ color: nextDark ? '#161d2e' : '#fdf6e3' });
+        if (pBg && typeof pBg.catch === 'function') pBg.catch(function () {});
+      }
+    } catch (err) {
+      // 忽略异常
+    }
+  }
+
+  function hideSplash() {
+    if (splashHidden || !isNative()) return;
+    splashHidden = true;
+    try {
+      var SplashScreen = getPlugins().SplashScreen;
+      if (SplashScreen && typeof SplashScreen.hide === 'function') {
+        var p = SplashScreen.hide();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
       }
     } catch (err) {
       // 忽略异常
@@ -107,69 +150,197 @@
     return clean || fallback || 'timetable-town';
   }
 
-  function savePosterToGallery(canvas, nickname) {
-    if (!canvas) return Promise.reject(new Error('no_canvas'));
-    var safeNick = sanitizeFileName(nickname, '我的');
-    var filename = '课表小镇-' + safeNick + '-' + Date.now().toString(36) + '.png';
-    var dataUrl = canvas.toDataURL('image/png');
+  function resolvePosterNames(nicknameOrFilename) {
+    var raw = String(nicknameOrFilename || '').trim();
+    if (/\.png$/i.test(raw)) {
+      var base = sanitizeFileName(raw.replace(/\.png$/i, ''), '课表小镇');
+      return {
+        safeNick: base,
+        galleryFilename: base + '.png',
+        downloadFilename: base + '.png',
+        cacheFilename: 'ttown-poster-' + Date.now().toString(36) + '.png'
+      };
+    }
+    var safeNick = sanitizeFileName(raw, '我的');
+    return {
+      safeNick: safeNick,
+      galleryFilename: '课表小镇-' + safeNick + '-' + Date.now().toString(36) + '.png',
+      downloadFilename: '课表小镇-' + safeNick + '.png',
+      cacheFilename: 'ttown-poster-' + Date.now().toString(36) + '.png'
+    };
+  }
+
+  function canvasToPngBlob(canvas) {
+    if (TT.share && typeof TT.share.canvasToBlob === 'function') {
+      return TT.share.canvasToBlob(canvas);
+    }
+    return new Promise(function (resolve, reject) {
+      if (canvas && typeof canvas.toBlob === 'function') {
+        canvas.toBlob(function (blob) {
+          if (blob) {
+            resolve(blob);
+          } else {
+            reject(new Error('blob_failed'));
+          }
+        }, 'image/png');
+        return;
+      }
+      reject(new Error('toBlob_unsupported'));
+    });
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        resolve(String(reader.result || ''));
+      };
+      reader.onerror = function () {
+        reject(reader.error || new Error('filereader_failed'));
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    var str = String(dataUrl || '');
+    var commaIdx = str.indexOf(',');
+    var header = commaIdx >= 0 ? str.slice(0, commaIdx) : '';
+    var b64 = commaIdx >= 0 ? str.slice(commaIdx + 1) : str;
+    var mimeMatch = header.match(/data:([^;]+)/i);
+    var mime = (mimeMatch && mimeMatch[1]) || 'image/png';
+    var binary = atob(b64);
+    var len = binary.length;
+    var bytes = new Uint8Array(len);
+    for (var i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
+  function resolvePosterDataUrl(canvasOrDataUrl) {
+    if (typeof canvasOrDataUrl === 'string') {
+      return Promise.resolve(canvasOrDataUrl);
+    }
+    if (canvasOrDataUrl && typeof canvasOrDataUrl.toBlob === 'function') {
+      return canvasToPngBlob(canvasOrDataUrl).then(blobToDataUrl);
+    }
+    if (canvasOrDataUrl && typeof canvasOrDataUrl.toDataURL === 'function') {
+      return Promise.resolve(canvasOrDataUrl.toDataURL('image/png'));
+    }
+    return Promise.reject(new Error('invalid_poster_source'));
+  }
+
+  function resolvePosterBlob(canvasOrDataUrl) {
+    if (typeof canvasOrDataUrl === 'string') {
+      try {
+        return Promise.resolve(dataUrlToBlob(canvasOrDataUrl));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    return canvasToPngBlob(canvasOrDataUrl);
+  }
+
+  function triggerBlobDownload(blob, downloadName) {
+    return new Promise(function (resolve) {
+      var url = URL.createObjectURL(blob);
+      var link = document.createElement('a');
+      link.download = downloadName;
+      link.href = url;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(function () {
+        URL.revokeObjectURL(url);
+      }, 1000);
+      resolve({ ok: true, mode: 'download', path: downloadName });
+    });
+  }
+
+  function savePosterToGallery(canvasOrDataUrl, filename) {
+    if (!canvasOrDataUrl) return Promise.reject(new Error('no_canvas'));
+    var names = resolvePosterNames(filename);
 
     if (isNative()) {
       var MediaStore = getPlugins().MediaStore;
       if (MediaStore && typeof MediaStore.saveImageToGallery === 'function') {
-        return MediaStore.saveImageToGallery({
-          dataUrl: dataUrl,
-          filename: filename,
-          album: '课表小镇'
+        return resolvePosterDataUrl(canvasOrDataUrl).then(function (dataUrl) {
+          return MediaStore.saveImageToGallery({
+            dataUrl: dataUrl,
+            filename: names.galleryFilename,
+            album: '课表小镇'
+          });
         }).then(function (res) {
           haptic('success');
-          return { ok: true, mode: 'gallery', path: (res && res.path) || ('Pictures/课表小镇/' + filename) };
+          return { ok: true, mode: 'gallery', path: (res && res.path) || ('Pictures/课表小镇/' + names.galleryFilename) };
         });
       }
     }
 
-    return new Promise(function (resolve) {
-      var link = document.createElement('a');
-      link.download = '课表小镇-' + safeNick + '.png';
-      link.href = dataUrl;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      resolve({ ok: true, mode: 'download', path: link.download });
+    if (typeof canvasOrDataUrl === 'string') {
+      return new Promise(function (resolve) {
+        var link = document.createElement('a');
+        link.download = names.downloadFilename;
+        link.href = canvasOrDataUrl;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        resolve({ ok: true, mode: 'download', path: link.download });
+      });
+    }
+
+    return resolvePosterBlob(canvasOrDataUrl).then(function (blob) {
+      return triggerBlobDownload(blob, names.downloadFilename);
     });
   }
 
-  function sharePosterImage(canvas, nickname) {
-    if (!canvas) return Promise.reject(new Error('no_canvas'));
-    var safeNick = sanitizeFileName(nickname, '我的');
-    var filename = 'ttown-poster-' + Date.now().toString(36) + '.png';
-    var dataUrl = canvas.toDataURL('image/png');
-    var commaIdx = dataUrl.indexOf(',');
-    var base64Data = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  function sharePosterImage(canvasOrDataUrl, filename, shareMeta) {
+    if (!canvasOrDataUrl) return Promise.reject(new Error('no_canvas'));
+    var names = resolvePosterNames(filename);
+    var meta = shareMeta && typeof shareMeta === 'object' ? shareMeta : {};
+    var shareTitle = meta.title || (names.safeNick + '的一周课表小镇');
+    var shareTextBody = meta.text || '分享我的一周课表小镇海报 ✨';
+    var shareDialogTitle = meta.dialogTitle || '分享小镇海报';
 
     var plugins = getPlugins();
     if (isNative() && plugins.Filesystem && plugins.Share) {
-      return plugins.Filesystem.writeFile({
-        path: filename,
-        data: base64Data,
-        directory: 'CACHE'
+      return resolvePosterDataUrl(canvasOrDataUrl).then(function (dataUrl) {
+        var commaIdx = dataUrl.indexOf(',');
+        var base64Data = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        return plugins.Filesystem.writeFile({
+          path: names.cacheFilename,
+          data: base64Data,
+          directory: 'CACHE'
+        });
       }).then(function (writeRes) {
         return plugins.Share.share({
-          title: safeNick + '的一周课表小镇',
-          text: '分享我的一周课表小镇海报 ✨',
+          title: shareTitle,
+          text: shareTextBody,
           files: [writeRes.uri],
-          dialogTitle: '分享小镇海报'
+          dialogTitle: shareDialogTitle
         });
       }).then(function () {
         return { ok: true, mode: 'native_share' };
       });
     }
 
-    if (TT.share && typeof TT.share.copyPosterToClipboard === 'function' && TT.share.canCopyPosterImage()) {
-      return TT.share.copyPosterToClipboard(canvas).then(function () {
+    var canClipboardImage = Boolean(
+      typeof window !== 'undefined' &&
+      window.ClipboardItem &&
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.write === 'function'
+    );
+    if (canClipboardImage) {
+      return resolvePosterBlob(canvasOrDataUrl).then(function (blob) {
+        var item = new window.ClipboardItem({ 'image/png': blob });
+        return navigator.clipboard.write([item]);
+      }).then(function () {
         return { ok: true, mode: 'clipboard' };
       });
     }
-    return savePosterToGallery(canvas, nickname);
+    return savePosterToGallery(canvasOrDataUrl, filename);
   }
 
   function shareText(title, text, dialogTitle) {
@@ -226,7 +397,7 @@
     });
   }
 
-  // ==================== Android 物理/侧滑返回键拦截 ====================
+  // ==================== Android 物理/侧滑返回键与前后台生命周期 ====================
   function registerBackButton(handler) {
     if (!isNative() || typeof handler !== 'function') return;
     var App = getPlugins().App;
@@ -246,16 +417,118 @@
     }
   }
 
-  // ==================== 原生 Preferences 存储镜像防丢档 ====================
-  function backupStateJson(rawJson) {
+  function emitLifecycleChange(isActive) {
+    var active = Boolean(isActive);
+    if (!active) {
+      flushBackup();
+    }
+    if (lastLifecycleActive === active) return;
+    lastLifecycleActive = active;
+    for (var i = 0; i < lifecycleListeners.length; i++) {
+      try {
+        lifecycleListeners[i](active);
+      } catch (err) {
+        // 忽略单个生命周期回调异常
+      }
+    }
+  }
+
+  function ensureNativeLifecycleBridge() {
+    if (nativeLifecycleBound || !isNative()) return;
+    var App = getPlugins().App;
+    if (!App || typeof App.addListener !== 'function') return;
+    nativeLifecycleBound = true;
+    try {
+      App.addListener('appStateChange', function (state) {
+        emitLifecycleChange(Boolean(state && state.isActive));
+      });
+      App.addListener('pause', function () {
+        emitLifecycleChange(false);
+      });
+      App.addListener('resume', function () {
+        emitLifecycleChange(true);
+      });
+    } catch (err) {
+      nativeLifecycleBound = false;
+    }
+  }
+
+  function onLifecycleChange(cb) {
+    if (typeof cb !== 'function') {
+      return function () {};
+    }
+    lifecycleListeners.push(cb);
+    ensureNativeLifecycleBridge();
+    return function () {
+      var idx = lifecycleListeners.indexOf(cb);
+      if (idx !== -1) {
+        lifecycleListeners.splice(idx, 1);
+      }
+    };
+  }
+
+  // ==================== 原生 Preferences 存储镜像防丢档（合并防抖 + 退出立刷） ====================
+  function writeBackupNow(rawJson) {
     if (!isNative() || typeof rawJson !== 'string') return;
+    if (rawJson === lastBackedUpJson) return;
     var Prefs = getPlugins().Preferences;
     if (!Prefs || typeof Prefs.set !== 'function') return;
+    lastBackedUpJson = rawJson;
     try {
-      Prefs.set({ key: BACKUP_KEY, value: rawJson }).catch(function () {});
+      var p = Prefs.set({ key: BACKUP_KEY, value: rawJson });
+      if (p && typeof p.catch === 'function') {
+        p.catch(function () {
+          if (lastBackedUpJson === rawJson) {
+            lastBackedUpJson = null;
+          }
+        });
+      }
     } catch (err) {
-      // 忽略异常
+      if (lastBackedUpJson === rawJson) {
+        lastBackedUpJson = null;
+      }
     }
+  }
+
+  function flushBackup() {
+    if (backupTimerId !== null) {
+      clearTimeout(backupTimerId);
+      backupTimerId = null;
+    }
+    if (pendingBackupJson !== null) {
+      var payload = pendingBackupJson;
+      pendingBackupJson = null;
+      writeBackupNow(payload);
+    }
+  }
+
+  function backupStateJson(rawJson, immediate) {
+    if (!isNative() || typeof rawJson !== 'string') return;
+    ensureNativeLifecycleBridge();
+    if (rawJson === lastBackedUpJson) {
+      if (backupTimerId !== null) {
+        clearTimeout(backupTimerId);
+        backupTimerId = null;
+      }
+      pendingBackupJson = null;
+      return;
+    }
+    pendingBackupJson = rawJson;
+    if (immediate === true) {
+      flushBackup();
+      return;
+    }
+    if (backupTimerId !== null) {
+      clearTimeout(backupTimerId);
+    }
+    backupTimerId = setTimeout(function () {
+      backupTimerId = null;
+      var payload = pendingBackupJson;
+      pendingBackupJson = null;
+      if (payload !== null) {
+        writeBackupNow(payload);
+      }
+    }, BACKUP_DEBOUNCE_MS);
   }
 
   function restoreBackupIfMissing() {
@@ -273,6 +546,7 @@
       .then(function (res) {
         if (res && res.value && res.value.length > 20 && window.localStorage) {
           window.localStorage.setItem(TT.store.STORAGE_KEY, res.value);
+          lastBackedUpJson = res.value;
           return true;
         }
         return false;
@@ -282,7 +556,20 @@
       });
   }
 
-  // ==================== 课前 15 分钟原生本地通知 ====================
+  function attachBackupSafetyHooks() {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pagehide', flushBackup);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) {
+          flushBackup();
+        }
+      });
+    }
+  }
+
+  // ==================== 课前 15 分钟与事项原生本地通知（签名去重 + 串行队列 + 防抖） ====================
   function isRemindersEnabled() {
     try {
       return window.localStorage && window.localStorage.getItem(REMINDER_PREF_KEY) === '1';
@@ -301,7 +588,161 @@
     }
   }
 
-  function cancelNotificationsInRange(minId, maxId) {
+  function readNotifSig(key) {
+    try {
+      return (window.localStorage && window.localStorage.getItem(key)) || '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  function writeNotifSig(key, sig) {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(key, String(sig || ''));
+      }
+    } catch (err) {
+      // 忽略异常
+    }
+  }
+
+  function clearNotifSig(key) {
+    try {
+      if (window.localStorage) {
+        window.localStorage.removeItem(key);
+      }
+    } catch (err) {
+      // 忽略异常
+    }
+  }
+
+  function hashString(str) {
+    var s = String(str || '');
+    var h1 = 2166136261;
+    var h2 = (0x811c9dc5 ^ 0x9e3779b9) >>> 0;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 16777619);
+      h2 ^= (c + i);
+      h2 = Math.imul(h2, 16777619);
+    }
+    return (h1 >>> 0).toString(36) + '_' + (h2 >>> 0).toString(36) + '_' + s.length;
+  }
+
+  function computeNotifSignature(notifications, useExact) {
+    if (!notifications || notifications.length === 0) {
+      return 'empty';
+    }
+    var parts = new Array(notifications.length);
+    var exactFlag = useExact ? '1' : '0';
+    for (var i = 0; i < notifications.length; i++) {
+      var n = notifications[i];
+      var atMs = n.schedule && n.schedule.at
+        ? (typeof n.schedule.at.getTime === 'function' ? n.schedule.at.getTime() : Number(n.schedule.at))
+        : 0;
+      parts[i] = n.id + '|' + atMs + '|' + (n.title || '') + '|' + (n.body || '') + '|' + exactFlag;
+    }
+    return 'v1:' + hashString(parts.join('\n'));
+  }
+
+  function ensureNotificationChannel(LN, config) {
+    if (!LN || typeof LN.createChannel !== 'function' || !config || !config.id) {
+      return Promise.resolve();
+    }
+    if (createdChannels[config.id]) {
+      return Promise.resolve();
+    }
+    return LN.createChannel(config)
+      .then(function () {
+        createdChannels[config.id] = true;
+      })
+      .catch(function () {});
+  }
+
+  function enqueueReminderOp(taskFn) {
+    var next = reminderQueue.then(taskFn, taskFn);
+    reminderQueue = next.then(function () {}, function () {});
+    return next;
+  }
+
+  function cancelPendingReminderDebounce(kind, cancelledResult) {
+    var slot = reminderDebouncers[kind];
+    if (!slot) return;
+    if (slot.timerId !== null) {
+      clearTimeout(slot.timerId);
+      slot.timerId = null;
+    }
+    if (slot.waiters.length > 0) {
+      var list = slot.waiters;
+      slot.waiters = [];
+      slot.latestState = null;
+      slot.forcePrompt = false;
+      slot.force = false;
+      for (var i = 0; i < list.length; i++) {
+        list[i].resolve(cancelledResult);
+      }
+    }
+  }
+
+  function scheduleReminderSync(kind, state, forcePrompt, opts, runnerFn) {
+    var slot = reminderDebouncers[kind];
+    var immediate = Boolean(forcePrompt || (opts && opts.immediate));
+    var forceSync = Boolean(forcePrompt || (opts && opts.force));
+
+    return new Promise(function (resolve) {
+      slot.latestState = state;
+      slot.forcePrompt = slot.forcePrompt || Boolean(forcePrompt);
+      slot.force = slot.force || forceSync;
+      slot.waiters.push({ resolve: resolve });
+
+      function flushSlot() {
+        slot.timerId = null;
+        var waiters = slot.waiters;
+        var runState = slot.latestState;
+        var runForcePrompt = slot.forcePrompt;
+        var runForce = slot.force;
+        slot.waiters = [];
+        slot.latestState = null;
+        slot.forcePrompt = false;
+        slot.force = false;
+
+        enqueueReminderOp(function () {
+          return runnerFn(runState, runForcePrompt, runForce);
+        }).then(function (res) {
+          for (var i = 0; i < waiters.length; i++) {
+            waiters[i].resolve(res);
+          }
+        }, function () {
+          var fallback = { ok: false, reason: 'error' };
+          for (var i = 0; i < waiters.length; i++) {
+            waiters[i].resolve(fallback);
+          }
+        });
+      }
+
+      if (slot.timerId !== null) {
+        clearTimeout(slot.timerId);
+        slot.timerId = null;
+      }
+
+      if (immediate) {
+        flushSlot();
+      } else {
+        slot.timerId = setTimeout(flushSlot, REMINDER_DEBOUNCE_MS);
+      }
+    });
+  }
+
+  function resolveNotificationState(fallbackState) {
+    if (TT.store && typeof TT.store.getStateRef === 'function') {
+      var ref = TT.store.getStateRef();
+      if (ref) return ref;
+    }
+    return fallbackState || null;
+  }
+
+  function cancelNotificationsInRangeRaw(minId, maxId) {
     if (!isNative()) return Promise.resolve();
     var LN = getPlugins().LocalNotifications;
     if (!LN || typeof LN.getPending !== 'function') return Promise.resolve();
@@ -322,11 +763,29 @@
   }
 
   function cancelClassReminders() {
-    return cancelNotificationsInRange(CLASS_ID_MIN, CLASS_ID_MAX);
+    cancelPendingReminderDebounce('class', { ok: true, count: 0, cancelled: true });
+    if (!isNative()) {
+      clearNotifSig(CLASS_SIG_KEY);
+      return Promise.resolve();
+    }
+    return enqueueReminderOp(function () {
+      return cancelNotificationsInRangeRaw(CLASS_ID_MIN, CLASS_ID_MAX).then(function () {
+        clearNotifSig(CLASS_SIG_KEY);
+      });
+    });
   }
 
   function cancelItemReminders() {
-    return cancelNotificationsInRange(ITEM_ID_MIN, ITEM_ID_MAX);
+    cancelPendingReminderDebounce('item', { ok: true, count: 0, immediateCount: 0, cancelled: true });
+    if (!isNative()) {
+      clearNotifSig(ITEM_SIG_KEY);
+      return Promise.resolve();
+    }
+    return enqueueReminderOp(function () {
+      return cancelNotificationsInRangeRaw(ITEM_ID_MIN, ITEM_ID_MAX).then(function () {
+        clearNotifSig(ITEM_SIG_KEY);
+      });
+    });
   }
 
   function ensureNotificationPermission(forcePrompt) {
@@ -408,124 +867,154 @@
     return s + ' ';
   }
 
-  function syncClassReminders(state, forcePrompt) {
+  function buildClassNotifications(state, useExact) {
+    if (!TT.store) return [];
+    var termList = (state && Array.isArray(state.terms) && state.terms.length > 0)
+      ? state.terms
+      : [{
+          courses: (state && state.courses) || [],
+          periods: (state && state.periods) || [],
+          semester: (state && state.semester) || null
+        }];
+
+    var now = new Date();
+    var notifications = [];
+    var nextId = CLASS_ID_MIN + 1;
+
+    for (var offset = 0; offset < 7; offset++) {
+      var targetDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 0, 0, 0, 0);
+      var dayIdx = targetDate.getDay() === 0 ? 7 : targetDate.getDay();
+
+      for (var tIdx = 0; tIdx < termList.length; tIdx++) {
+        var termObj = termList[tIdx];
+        var courses = (termObj && termObj.courses) || [];
+        var periods = (termObj && termObj.periods) || [];
+        var semester = (termObj && termObj.semester) || null;
+        if (courses.length === 0) continue;
+
+        var meta = typeof TT.store.getSemesterWeekMeta === 'function'
+          ? TT.store.getSemesterWeekMeta(targetDate, semester)
+          : TT.store.getSemesterWeek(targetDate, semester);
+        if (!meta.inRange) continue;
+
+        for (var i = 0; i < courses.length; i++) {
+          var c = courses[i];
+          if (!c || c.day !== dayIdx) continue;
+          if (!TT.store.isCourseActiveInWeek(c, meta.rawWeek)) continue;
+
+          var startStr = c.customStart;
+          if (!startStr) {
+            var sp = periods[c.startPeriod - 1];
+            startStr = sp ? sp.start : '';
+          }
+          if (!startStr || startStr.indexOf(':') === -1) continue;
+          var hm = startStr.split(':');
+          var h = parseInt(hm[0], 10);
+          var m = parseInt(hm[1], 10);
+          if (isNaN(h) || isNaN(m)) continue;
+
+          var classTime = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), h, m, 0, 0);
+          var fireAt = new Date(classTime.getTime() - 15 * 60 * 1000);
+          if (fireAt.getTime() <= now.getTime() + 10000) continue;
+
+          var locPart = c.location ? ' · 地点：' + c.location : '';
+          notifications.push({
+            id: nextId++,
+            title: '⏰ 15 分钟后上课：' + c.name,
+            body: startStr + ' 开课' + locPart,
+            channelId: REMINDER_CHANNEL_ID,
+            schedule: { at: fireAt, allowWhileIdle: true },
+            isExactNotification: useExact,
+            foreground: true,
+            autoCancel: true,
+            smallIcon: 'ic_stat_town',
+            iconColor: '#e76f51'
+          });
+          if (notifications.length >= 45) break;
+        }
+        if (notifications.length >= 45) break;
+      }
+      if (notifications.length >= 45) break;
+    }
+
+    return notifications;
+  }
+
+  function runSyncClassReminders(fallbackState, forcePrompt, forceSync) {
     if (!isNative()) return Promise.resolve({ ok: false, reason: 'not_native' });
     var LN = getPlugins().LocalNotifications;
     if (!LN) return Promise.resolve({ ok: false, reason: 'no_plugin' });
 
     if (!isRemindersEnabled()) {
-      return cancelClassReminders().then(function () {
+      return cancelNotificationsInRangeRaw(CLASS_ID_MIN, CLASS_ID_MAX).then(function () {
+        clearNotifSig(CLASS_SIG_KEY);
         return { ok: true, count: 0 };
       });
     }
 
     return ensureNotificationPermission(forcePrompt).then(function (granted) {
       if (!granted) {
+        clearNotifSig(CLASS_SIG_KEY);
         return { ok: false, reason: 'denied' };
       }
 
-      var channelPromise = typeof LN.createChannel === 'function'
-        ? LN.createChannel({
-            id: REMINDER_CHANNEL_ID,
-            name: '上课前提醒',
-            description: '每节课开始前 15 分钟发送本地提醒',
-            importance: 4,
-            visibility: 1,
-            vibration: true
-          }).catch(function () {})
-        : Promise.resolve();
+      return resolveExactNotificationFlag(forcePrompt).then(function (exactFlag) {
+        var useExact = Boolean(exactFlag);
+        var state = resolveNotificationState(fallbackState);
+        var notifications = buildClassNotifications(state, useExact);
+        var nextSig = computeNotifSignature(notifications, useExact);
 
-      return Promise.all([channelPromise, resolveExactNotificationFlag(forcePrompt)]).then(function (pair) {
-        var useExact = Boolean(pair[1]);
-        return cancelClassReminders().then(function () {
-          var termList = (state && Array.isArray(state.terms) && state.terms.length > 0)
-            ? state.terms
-            : [{
-                courses: (state && state.courses) || [],
-                periods: (state && state.periods) || [],
-                semester: (state && state.semester) || null
-              }];
-          if (!TT.store) return { ok: true, count: 0 };
+        if (!forceSync && nextSig === readNotifSig(CLASS_SIG_KEY)) {
+          return { ok: true, count: notifications.length, skipped: true };
+        }
 
-          var now = new Date();
-          var notifications = [];
-          var nextId = 1001;
+        var channelPromise = notifications.length > 0
+          ? ensureNotificationChannel(LN, {
+              id: REMINDER_CHANNEL_ID,
+              name: '上课前提醒',
+              description: '每节课开始前 15 分钟发送本地提醒',
+              importance: 4,
+              visibility: 1,
+              vibration: true
+            })
+          : Promise.resolve();
 
-          for (var offset = 0; offset < 7; offset++) {
-            var targetDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 0, 0, 0, 0);
-            var dayIdx = targetDate.getDay() === 0 ? 7 : targetDate.getDay();
-
-            for (var tIdx = 0; tIdx < termList.length; tIdx++) {
-              var termObj = termList[tIdx];
-              var courses = (termObj && termObj.courses) || [];
-              var periods = (termObj && termObj.periods) || [];
-              var semester = (termObj && termObj.semester) || null;
-              if (courses.length === 0) continue;
-
-              var meta = typeof TT.store.getSemesterWeekMeta === 'function'
-                ? TT.store.getSemesterWeekMeta(targetDate, semester)
-                : TT.store.getSemesterWeek(targetDate, semester);
-              if (!meta.inRange) continue;
-
-              for (var i = 0; i < courses.length; i++) {
-                var c = courses[i];
-                if (!c || c.day !== dayIdx) continue;
-                if (!TT.store.isCourseActiveInWeek(c, meta.rawWeek)) continue;
-
-                var startStr = c.customStart;
-                if (!startStr) {
-                  var sp = periods[c.startPeriod - 1];
-                  startStr = sp ? sp.start : '';
-                }
-                if (!startStr || startStr.indexOf(':') === -1) continue;
-                var hm = startStr.split(':');
-                var h = parseInt(hm[0], 10);
-                var m = parseInt(hm[1], 10);
-                if (isNaN(h) || isNaN(m)) continue;
-
-                var classTime = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), h, m, 0, 0);
-                var fireAt = new Date(classTime.getTime() - 15 * 60 * 1000);
-                if (fireAt.getTime() <= now.getTime() + 10000) continue;
-
-                var locPart = c.location ? ' · 地点：' + c.location : '';
-                notifications.push({
-                  id: nextId++,
-                  title: '⏰ 15 分钟后上课：' + c.name,
-                  body: startStr + ' 开课' + locPart,
-                  channelId: REMINDER_CHANNEL_ID,
-                  schedule: { at: fireAt, allowWhileIdle: true },
-                  isExactNotification: useExact,
-                  foreground: true,
-                  autoCancel: true,
-                  smallIcon: 'ic_stat_town',
-                  iconColor: '#e76f51'
-                });
-                if (notifications.length >= 45) break;
-              }
-              if (notifications.length >= 45) break;
-            }
-            if (notifications.length >= 45) break;
-          }
-
+        return channelPromise.then(function () {
+          return cancelNotificationsInRangeRaw(CLASS_ID_MIN, CLASS_ID_MAX);
+        }).then(function () {
           if (notifications.length === 0) {
+            writeNotifSig(CLASS_SIG_KEY, nextSig);
             return { ok: true, count: 0 };
           }
           return LN.schedule({ notifications: notifications }).then(function () {
+            writeNotifSig(CLASS_SIG_KEY, nextSig);
             return { ok: true, count: notifications.length };
           });
         });
       });
     }).catch(function () {
+      clearNotifSig(CLASS_SIG_KEY);
       return { ok: false, reason: 'error' };
     });
   }
 
+  function syncClassReminders(state, forcePrompt, opts) {
+    if (forcePrompt && typeof forcePrompt === 'object') {
+      opts = forcePrompt;
+      forcePrompt = Boolean(opts.forcePrompt);
+    }
+    if (!isNative()) return Promise.resolve({ ok: false, reason: 'not_native' });
+    if (!getPlugins().LocalNotifications) return Promise.resolve({ ok: false, reason: 'no_plugin' });
+    return scheduleReminderSync('class', state, Boolean(forcePrompt), opts, runSyncClassReminders);
+  }
+
   // ==================== 作业（24h前/超时）、记要与备注多提醒原生本地通知 ====================
-  function syncItemReminders(state, forcePrompt) {
+  function runSyncItemReminders(fallbackState, forcePrompt, forceSync) {
     if (!isNative()) return Promise.resolve({ ok: false, reason: 'not_native' });
     var LN = getPlugins().LocalNotifications;
     if (!LN) return Promise.resolve({ ok: false, reason: 'no_plugin' });
 
+    var state = resolveNotificationState(fallbackState);
     var nowMs = Date.now();
     var termList = (state && Array.isArray(state.terms) && state.terms.length > 0)
       ? state.terms
@@ -573,7 +1062,7 @@
               body: courseTag + starTag + snippet + '（剩余 ' + formatNotifRemaining(msLeft) + '）',
               extra: { kind: 'homework', itemId: hw.id, termId: termId }
             });
-            markRecords.push({ termId: termId, hwId: hw.id, flags: { notified24h: true } });
+            markRecords.push({ id: hw.id, termId: termId, type: '24h' });
           }
           if (msLeft > 3000) {
             scheduledCandidates.push({
@@ -591,7 +1080,7 @@
               body: courseTag + starTag + snippet + '（截止于 ' + formatNotifDateTime(hw.dueAt) + '）',
               extra: { kind: 'homework', itemId: hw.id, termId: termId }
             });
-            markRecords.push({ termId: termId, hwId: hw.id, flags: { notifiedOverdue: true } });
+            markRecords.push({ id: hw.id, termId: termId, type: 'overdue' });
           }
         }
       }
@@ -636,90 +1125,130 @@
     }
 
     if (scheduledCandidates.length === 0 && immediateCandidates.length === 0) {
-      return cancelItemReminders().then(function () {
+      if (!forceSync && readNotifSig(ITEM_SIG_KEY) === 'empty') {
+        return Promise.resolve({ ok: true, count: 0, immediateCount: 0, skipped: true });
+      }
+      return cancelNotificationsInRangeRaw(ITEM_ID_MIN, ITEM_ID_MAX).then(function () {
+        writeNotifSig(ITEM_SIG_KEY, 'empty');
         return { ok: true, count: 0, immediateCount: 0 };
       });
     }
 
     return ensureNotificationPermission(forcePrompt).then(function (granted) {
       if (!granted) {
+        clearNotifSig(ITEM_SIG_KEY);
         return { ok: false, reason: 'denied' };
       }
 
-      var channelPromise = typeof LN.createChannel === 'function'
-        ? LN.createChannel({
-            id: ITEM_CHANNEL_ID,
-            name: '作业与事项提醒',
-            description: '作业截止前 24 小时、已超时提醒，以及记要与备注定时提醒',
-            importance: 4,
-            visibility: 1,
-            vibration: true
-          }).catch(function () {})
-        : Promise.resolve();
+      return resolveExactNotificationFlag(forcePrompt).then(function (exactFlag) {
+        var useExact = Boolean(exactFlag);
+        scheduledCandidates.sort(function (a, b) { return a.atMs - b.atMs; });
+        var capped = scheduledCandidates.slice(0, 80);
+        var nextId = ITEM_ID_MIN + 1;
+        var scheduledBatch = [];
+        for (var s = 0; s < capped.length; s++) {
+          var item = capped[s];
+          scheduledBatch.push({
+            id: nextId++,
+            title: item.title,
+            body: item.body,
+            channelId: ITEM_CHANNEL_ID,
+            schedule: { at: new Date(item.atMs), allowWhileIdle: true },
+            isExactNotification: useExact,
+            foreground: true,
+            autoCancel: true,
+            smallIcon: 'ic_stat_town',
+            iconColor: '#e76f51',
+            extra: item.extra
+          });
+        }
 
-      return Promise.all([channelPromise, resolveExactNotificationFlag(forcePrompt)]).then(function (pair) {
-        var useExact = Boolean(pair[1]);
-        return cancelItemReminders().then(function () {
-          scheduledCandidates.sort(function (a, b) { return a.atMs - b.atMs; });
-          var capped = scheduledCandidates.slice(0, 80);
-          var nextId = ITEM_ID_MIN + 1;
-          var scheduledBatch = [];
-          for (var s = 0; s < capped.length; s++) {
-            var item = capped[s];
-            scheduledBatch.push({
-              id: nextId++,
-              title: item.title,
-              body: item.body,
-              channelId: ITEM_CHANNEL_ID,
-              schedule: { at: new Date(item.atMs), allowWhileIdle: true },
-              isExactNotification: useExact,
-              foreground: true,
-              autoCancel: true,
-              smallIcon: 'ic_stat_town',
-              iconColor: '#e76f51',
-              extra: item.extra
-            });
+        var immediateBatch = [];
+        for (var m = 0; m < immediateCandidates.length; m++) {
+          var im = immediateCandidates[m];
+          immediateBatch.push({
+            id: im.id,
+            title: im.title,
+            body: im.body,
+            channelId: ITEM_CHANNEL_ID,
+            isExactNotification: false,
+            foreground: true,
+            autoCancel: true,
+            smallIcon: 'ic_stat_town',
+            iconColor: '#e76f51',
+            extra: im.extra
+          });
+        }
+
+        var nextSig = computeNotifSignature(scheduledBatch, useExact);
+        var sigUnchanged = !forceSync && nextSig === readNotifSig(ITEM_SIG_KEY);
+
+        if (sigUnchanged && immediateBatch.length === 0) {
+          return { ok: true, count: scheduledBatch.length, immediateCount: 0, skipped: true };
+        }
+
+        var needsChannel = (!sigUnchanged && scheduledBatch.length > 0) || immediateBatch.length > 0;
+        var channelPromise = needsChannel
+          ? ensureNotificationChannel(LN, {
+              id: ITEM_CHANNEL_ID,
+              name: '作业与事项提醒',
+              description: '作业截止前 24 小时、已超时提醒，以及记要与备注定时提醒',
+              importance: 4,
+              visibility: 1,
+              vibration: true
+            })
+          : Promise.resolve();
+
+        return channelPromise.then(function () {
+          if (sigUnchanged) {
+            return Promise.resolve();
           }
-
-          var immediateBatch = [];
-          for (var m = 0; m < immediateCandidates.length; m++) {
-            var im = immediateCandidates[m];
-            immediateBatch.push({
-              id: im.id,
-              title: im.title,
-              body: im.body,
-              channelId: ITEM_CHANNEL_ID,
-              isExactNotification: false,
-              foreground: true,
-              autoCancel: true,
-              smallIcon: 'ic_stat_town',
-              iconColor: '#e76f51',
-              extra: im.extra
-            });
-          }
-
-          var pSched = scheduledBatch.length > 0
-            ? LN.schedule({ notifications: scheduledBatch })
-            : Promise.resolve();
-
-          return pSched.then(function () {
-            if (immediateBatch.length === 0) {
-              return { ok: true, count: scheduledBatch.length, immediateCount: 0 };
+          return cancelNotificationsInRangeRaw(ITEM_ID_MIN, ITEM_ID_MAX).then(function () {
+            if (scheduledBatch.length === 0) {
+              writeNotifSig(ITEM_SIG_KEY, nextSig);
+              return;
             }
-            return LN.schedule({ notifications: immediateBatch }).then(function () {
-              if (TT.store && typeof TT.store.markHomeworkNotified === 'function') {
+            return LN.schedule({ notifications: scheduledBatch }).then(function () {
+              writeNotifSig(ITEM_SIG_KEY, nextSig);
+            });
+          });
+        }).then(function () {
+          if (immediateBatch.length === 0) {
+            return { ok: true, count: scheduledBatch.length, immediateCount: 0 };
+          }
+          return LN.schedule({ notifications: immediateBatch }).then(function () {
+            if (TT.store && markRecords.length > 0) {
+              if (typeof TT.store.markHomeworksNotifiedBatch === 'function') {
+                TT.store.markHomeworksNotifiedBatch(markRecords);
+              } else if (typeof TT.store.markHomeworkNotified === 'function') {
                 for (var mk = 0; mk < markRecords.length; mk++) {
-                  TT.store.markHomeworkNotified(markRecords[mk].termId, markRecords[mk].hwId, markRecords[mk].flags);
+                  var rec = markRecords[mk];
+                  TT.store.markHomeworkNotified(
+                    rec.termId,
+                    rec.id,
+                    rec.type === 'overdue' ? { notifiedOverdue: true } : { notified24h: true }
+                  );
                 }
               }
-              return { ok: true, count: scheduledBatch.length, immediateCount: immediateBatch.length };
-            });
+            }
+            return { ok: true, count: scheduledBatch.length, immediateCount: immediateBatch.length };
           });
         });
       });
     }).catch(function () {
+      clearNotifSig(ITEM_SIG_KEY);
       return { ok: false, reason: 'error' };
     });
+  }
+
+  function syncItemReminders(state, forcePrompt, opts) {
+    if (forcePrompt && typeof forcePrompt === 'object') {
+      opts = forcePrompt;
+      forcePrompt = Boolean(opts.forcePrompt);
+    }
+    if (!isNative()) return Promise.resolve({ ok: false, reason: 'not_native' });
+    if (!getPlugins().LocalNotifications) return Promise.resolve({ ok: false, reason: 'no_plugin' });
+    return scheduleReminderSync('item', state, Boolean(forcePrompt), opts, runSyncItemReminders);
   }
 
   function registerNotificationTap(handler) {
@@ -735,10 +1264,14 @@
     }
   }
 
+  attachBackupSafetyHooks();
+  ensureNativeLifecycleBridge();
+
   TT.native = {
     isNative: isNative,
     haptic: haptic,
     syncStatusBar: syncStatusBar,
+    hideSplash: hideSplash,
     copyText: copyText,
     savePosterToGallery: savePosterToGallery,
     sharePosterImage: sharePosterImage,
@@ -746,7 +1279,9 @@
     exportTextFile: exportTextFile,
     registerBackButton: registerBackButton,
     exitApp: exitApp,
+    onLifecycleChange: onLifecycleChange,
     backupStateJson: backupStateJson,
+    flushBackup: flushBackup,
     restoreBackupIfMissing: restoreBackupIfMissing,
     isRemindersEnabled: isRemindersEnabled,
     setRemindersEnabled: setRemindersEnabled,

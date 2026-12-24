@@ -50,11 +50,46 @@
     return mon.getFullYear() + '-' + ('0' + (mon.getMonth() + 1)).slice(-2) + '-' + ('0' + mon.getDate()).slice(-2);
   }
 
+  var semesterStartCache = Object.create(null);
+  var semesterStartCacheSize = 0;
+
+  function resolveSemesterStartInfo(rawStartDate) {
+    if (typeof rawStartDate === 'string' && rawStartDate.length === 10) {
+      var hit = semesterStartCache[rawStartDate];
+      if (hit) return hit;
+      if (isValidDateKey(rawStartDate)) {
+        var normalized = normalizeToMonday(rawStartDate);
+        var parts = normalized.split('-');
+        var startUtcMs = Date.UTC(
+          parseInt(parts[0], 10),
+          parseInt(parts[1], 10) - 1,
+          parseInt(parts[2], 10)
+        );
+        var entry = { normalized: normalized, startUtcMs: startUtcMs };
+        if (semesterStartCacheSize >= 64) {
+          semesterStartCache = Object.create(null);
+          semesterStartCacheSize = 0;
+        }
+        semesterStartCache[rawStartDate] = entry;
+        semesterStartCacheSize += 1;
+        if (normalized !== rawStartDate && !semesterStartCache[normalized]) {
+          semesterStartCache[normalized] = entry;
+          semesterStartCacheSize += 1;
+        }
+        return entry;
+      }
+    }
+    var defStr = computeDefaultSemesterStart();
+    return resolveSemesterStartInfo(defStr);
+  }
+
   function sanitizeSemester(raw) {
-    var total = raw && parseInt(raw.totalWeeks, 10);
+    var rawTotal = raw ? raw.totalWeeks : 20;
+    var total = typeof rawTotal === 'number' ? Math.floor(rawTotal) : parseInt(rawTotal, 10);
     if (!(total >= 1 && total <= 30)) total = 20;
+    var info = resolveSemesterStartInfo(raw && raw.startDate);
     return {
-      startDate: raw && raw.startDate ? normalizeToMonday(raw.startDate) : computeDefaultSemesterStart(),
+      startDate: info.normalized,
       totalWeeks: total
     };
   }
@@ -238,6 +273,27 @@
   ];
 
   var currentState = null;
+  var stateVersion = 1;
+  var cachedStateRef = null;
+  var cachedStateRefVersion = 0;
+  var cachedNextHwAlertVersion = 0;
+  var cachedNextHwAlertMs = Infinity;
+  var batchDepth = 0;
+  var batchDirty = false;
+  var batchImmediate = false;
+  var DAY_MS = 86400000;
+
+  function bumpStateVersion() {
+    stateVersion += 1;
+    cachedStateRef = null;
+    cachedStateRefVersion = 0;
+    cachedNextHwAlertVersion = 0;
+  }
+
+  function getStateVersion() {
+    ensureLoaded();
+    return stateVersion;
+  }
 
   function clonePeriods(periods) {
     return periods.map(function (p) {
@@ -431,17 +487,54 @@
     };
   }
 
-  function cloneTermRecord(t) {
+  function countUniqueCourseNames(courses) {
     var uniqueNames = Object.create(null);
     var uniqueCount = 0;
-    var courses = Array.isArray(t.courses) ? t.courses : [];
-    for (var i = 0; i < courses.length; i++) {
-      var nm = courses[i] && courses[i].name ? courses[i].name.trim() : '';
+    var list = Array.isArray(courses) ? courses : [];
+    for (var i = 0; i < list.length; i++) {
+      var nm = list[i] && list[i].name ? list[i].name.trim() : '';
       if (nm && !uniqueNames[nm]) {
         uniqueNames[nm] = true;
         uniqueCount += 1;
       }
     }
+    return uniqueCount;
+  }
+
+  function buildTermMeta(t) {
+    if (!t) return null;
+    var courses = Array.isArray(t.courses) ? t.courses : [];
+    var sem = t.semester || sanitizeSemester(null);
+    return {
+      id: t.id,
+      termKey: t.termKey || '',
+      label: t.label || '当前学期',
+      semester: { startDate: sem.startDate, totalWeeks: sem.totalWeeks },
+      courseCount: countUniqueCourseNames(courses),
+      slotCount: courses.length
+    };
+  }
+
+  function buildTermRefView(t) {
+    var courses = Array.isArray(t.courses) ? t.courses : [];
+    return {
+      id: t.id,
+      termKey: t.termKey || '',
+      label: t.label || '当前学期',
+      semester: t.semester,
+      periods: t.periods,
+      courses: courses,
+      checkins: t.checkins,
+      makeupCheckins: t.makeupCheckins,
+      homeworks: Array.isArray(t.homeworks) ? t.homeworks : [],
+      courseNotes: Array.isArray(t.courseNotes) ? t.courseNotes : [],
+      courseCount: countUniqueCourseNames(courses),
+      slotCount: courses.length
+    };
+  }
+
+  function cloneTermRecord(t) {
+    var courses = Array.isArray(t.courses) ? t.courses : [];
     return {
       id: t.id,
       termKey: t.termKey || '',
@@ -453,22 +546,33 @@
       makeupCheckins: cloneDateCourseMap(t.makeupCheckins),
       homeworks: (Array.isArray(t.homeworks) ? t.homeworks : []).map(cloneHomework),
       courseNotes: (Array.isArray(t.courseNotes) ? t.courseNotes : []).map(cloneCourseNote),
-      courseCount: uniqueCount,
+      courseCount: countUniqueCourseNames(courses),
       slotCount: courses.length
     };
   }
 
+  function compareTerms(a, b) {
+    var da = (a.semester && a.semester.startDate) || '9999-99-99';
+    var db = (b.semester && b.semester.startDate) || '9999-99-99';
+    if (da !== db) return da < db ? -1 : 1;
+    var oa = getTermOrder(a.termKey);
+    var ob = getTermOrder(b.termKey);
+    if (oa !== ob) return oa - ob;
+    return String(a.id).localeCompare(String(b.id));
+  }
+
   function sortTermsInPlace(terms) {
     if (!Array.isArray(terms) || terms.length <= 1) return;
-    terms.sort(function (a, b) {
-      var da = (a.semester && a.semester.startDate) || '9999-99-99';
-      var db = (b.semester && b.semester.startDate) || '9999-99-99';
-      if (da !== db) return da < db ? -1 : 1;
-      var oa = getTermOrder(a.termKey);
-      var ob = getTermOrder(b.termKey);
-      if (oa !== ob) return oa - ob;
-      return String(a.id).localeCompare(String(b.id));
-    });
+    var sorted = true;
+    for (var i = 1; i < terms.length; i++) {
+      if (compareTerms(terms[i - 1], terms[i]) > 0) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) {
+      terms.sort(compareTerms);
+    }
   }
 
   function findTermById(terms, id) {
@@ -508,8 +612,13 @@
     }
     var active = findTermById(state.terms, state.activeTermId) || state.terms[0];
     state.activeTermId = active.id;
-    active.semester = sanitizeSemester(state.semester);
-    active.periods = sanitizePeriods(state.periods);
+    var nextSem = sanitizeSemester(state.semester);
+    state.semester = { startDate: nextSem.startDate, totalWeeks: nextSem.totalWeeks };
+    active.semester = { startDate: nextSem.startDate, totalWeeks: nextSem.totalWeeks };
+    if (!Array.isArray(state.periods) || state.periods.length === 0) {
+      state.periods = sanitizePeriods(state.periods);
+    }
+    active.periods = state.periods;
     active.courses = Array.isArray(state.courses) ? state.courses : [];
     active.checkins = state.checkins && typeof state.checkins === 'object' ? state.checkins : {};
     active.makeupCheckins = state.makeupCheckins && typeof state.makeupCheckins === 'object' ? state.makeupCheckins : {};
@@ -522,13 +631,18 @@
     if (!state || !Array.isArray(state.terms) || state.terms.length === 0) return;
     var active = findTermById(state.terms, state.activeTermId) || state.terms[0];
     state.activeTermId = active.id;
-    state.semester = sanitizeSemester(active.semester);
-    state.periods = sanitizePeriods(active.periods);
-    state.courses = active.courses.map(cloneCourse);
-    state.checkins = cloneDateCourseMap(active.checkins);
-    state.makeupCheckins = cloneDateCourseMap(active.makeupCheckins);
-    state.homeworks = (Array.isArray(active.homeworks) ? active.homeworks : []).map(cloneHomework);
-    state.courseNotes = (Array.isArray(active.courseNotes) ? active.courseNotes : []).map(cloneCourseNote);
+    var cleanSem = sanitizeSemester(active.semester);
+    active.semester = { startDate: cleanSem.startDate, totalWeeks: cleanSem.totalWeeks };
+    state.semester = { startDate: cleanSem.startDate, totalWeeks: cleanSem.totalWeeks };
+    if (!Array.isArray(active.periods) || active.periods.length === 0) {
+      active.periods = sanitizePeriods(active.periods);
+    }
+    state.periods = active.periods;
+    state.courses = Array.isArray(active.courses) ? active.courses : [];
+    state.checkins = active.checkins && typeof active.checkins === 'object' ? active.checkins : {};
+    state.makeupCheckins = active.makeupCheckins && typeof active.makeupCheckins === 'object' ? active.makeupCheckins : {};
+    state.homeworks = Array.isArray(active.homeworks) ? active.homeworks : [];
+    state.courseNotes = Array.isArray(active.courseNotes) ? active.courseNotes : [];
   }
 
   function createEmptyState() {
@@ -1332,55 +1446,40 @@
     probeStorage();
     if (!canRead) {
       currentState = fallback;
+      bumpStateVersion();
       return currentState;
     }
     try {
       if (!raw) {
         currentState = fallback;
+        bumpStateVersion();
         return currentState;
       }
       var parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         currentState = fallback;
+        bumpStateVersion();
         return currentState;
       }
 
-      var periods = sanitizePeriods(parsed.periods);
-      var semester = sanitizeSemester(parsed.semester);
-      var courses = [];
-      if (Array.isArray(parsed.courses)) {
-        for (var i = 0; i < parsed.courses.length; i++) {
-          var clean = sanitizeCourse(parsed.courses[i], periods.length);
-          if (clean) courses.push(clean);
-        }
-      }
-
-      // 兼容旧版存量导入：若节次仍为出厂默认且已有 >=2 个时段携带一致的学校作息时间，一次性自动同步左侧节次时间
       var periodsAutoSynced = Boolean(parsed.periodsAutoSynced);
       var didAutoSyncPeriods = false;
-      if (!periodsAutoSynced && periodsEqual(periods, DEFAULT_PERIODS) && courses.length >= 2) {
-        var derivedLegacy = derivePeriodsFromCourses(courses, periods, { minCourses: 2 });
-        if (derivedLegacy && derivedLegacy.changedCount > 0) {
-          periods = derivedLegacy.periods;
-          cleanRedundantCourseCustomTimes(courses, periods);
-          didAutoSyncPeriods = true;
-        }
-        periodsAutoSynced = true;
-      }
-
-      var checkins = sanitizeDateCourseMap(parsed.checkins);
-      var makeupCheckins = sanitizeDateCourseMap(parsed.makeupCheckins);
-      var homeworks = sanitizeHomeworks(parsed.homeworks);
-      var courseNotes = sanitizeCourseNotes(parsed.courseNotes);
       var remarks = sanitizeRemarks(parsed.remarks);
 
-      // 多学期存档兼容加载：旧版无 terms 时自动包装为当前学期；新版从 terms 恢复并保持顶层镜像同步
+      // 多学期存档兼容加载：优先检测 parsed.terms 避免重复清洗顶层字段；旧版无 terms 时自动包装为当前学期
       var terms = [];
       var activeTermId = typeof parsed.activeTermId === 'string' && parsed.activeTermId.trim()
         ? parsed.activeTermId.trim()
         : '';
       var lastAutoTermId = typeof parsed.lastAutoTermId === 'string' ? parsed.lastAutoTermId.trim() : '';
       var didMigrateTerms = false;
+      var periods;
+      var semester;
+      var courses;
+      var checkins;
+      var makeupCheckins;
+      var homeworks;
+      var courseNotes;
 
       if (Array.isArray(parsed.terms) && parsed.terms.length > 0) {
         var seenTermIds = Object.create(null);
@@ -1395,26 +1494,61 @@
         sortTermsInPlace(terms);
         var activeObj = findTermById(terms, activeTermId) || terms[0];
         activeTermId = activeObj.id;
-        periods = sanitizePeriods(activeObj.periods);
-        semester = sanitizeSemester(activeObj.semester);
-        courses = activeObj.courses.map(cloneCourse);
-        checkins = cloneDateCourseMap(activeObj.checkins);
-        makeupCheckins = cloneDateCourseMap(activeObj.makeupCheckins);
-        homeworks = (Array.isArray(activeObj.homeworks) ? activeObj.homeworks : []).map(cloneHomework);
-        courseNotes = (Array.isArray(activeObj.courseNotes) ? activeObj.courseNotes : []).map(cloneCourseNote);
+        if (!periodsAutoSynced && periodsEqual(activeObj.periods, DEFAULT_PERIODS) && activeObj.courses.length >= 2) {
+          var derivedActive = derivePeriodsFromCourses(activeObj.courses, activeObj.periods, { minCourses: 2 });
+          if (derivedActive && derivedActive.changedCount > 0) {
+            activeObj.periods = derivedActive.periods;
+            cleanRedundantCourseCustomTimes(activeObj.courses, activeObj.periods);
+            didAutoSyncPeriods = true;
+          }
+          periodsAutoSynced = true;
+        }
+        periods = activeObj.periods;
+        semester = { startDate: activeObj.semester.startDate, totalWeeks: activeObj.semester.totalWeeks };
+        courses = activeObj.courses;
+        checkins = activeObj.checkins;
+        makeupCheckins = activeObj.makeupCheckins;
+        homeworks = activeObj.homeworks;
+        courseNotes = activeObj.courseNotes;
       } else {
-        var migratedTerm = createTermRecord({
+        periods = sanitizePeriods(parsed.periods);
+        semester = sanitizeSemester(parsed.semester);
+        courses = [];
+        if (Array.isArray(parsed.courses)) {
+          for (var i = 0; i < parsed.courses.length; i++) {
+            var clean = sanitizeCourse(parsed.courses[i], periods.length);
+            if (clean) courses.push(clean);
+          }
+        }
+
+        // 兼容旧版存量导入：若节次仍为出厂默认且已有 >=2 个时段携带一致的学校作息时间，一次性自动同步左侧节次时间
+        if (!periodsAutoSynced && periodsEqual(periods, DEFAULT_PERIODS) && courses.length >= 2) {
+          var derivedLegacy = derivePeriodsFromCourses(courses, periods, { minCourses: 2 });
+          if (derivedLegacy && derivedLegacy.changedCount > 0) {
+            periods = derivedLegacy.periods;
+            cleanRedundantCourseCustomTimes(courses, periods);
+            didAutoSyncPeriods = true;
+          }
+          periodsAutoSynced = true;
+        }
+
+        checkins = sanitizeDateCourseMap(parsed.checkins);
+        makeupCheckins = sanitizeDateCourseMap(parsed.makeupCheckins);
+        homeworks = sanitizeHomeworks(parsed.homeworks);
+        courseNotes = sanitizeCourseNotes(parsed.courseNotes);
+
+        var migratedTerm = {
           id: activeTermId || 'term_default',
           termKey: '',
           label: '当前学期',
-          semester: semester,
+          semester: { startDate: semester.startDate, totalWeeks: semester.totalWeeks },
           periods: periods,
           courses: courses,
           checkins: checkins,
           makeupCheckins: makeupCheckins,
           homeworks: homeworks,
           courseNotes: courseNotes
-        });
+        };
         terms = [migratedTerm];
         activeTermId = migratedTerm.id;
         didMigrateTerms = true;
@@ -1480,21 +1614,19 @@
         onboardingSeen: onboardingSeen
       };
 
+      bumpStateVersion();
       if (needsMigration) {
         save(currentState);
       }
       return currentState;
     } catch (err) {
       currentState = fallback;
+      bumpStateVersion();
       return currentState;
     }
   }
 
-  // 保存当前状态到 localStorage；写入失败保留内存态并上报一次，后续操作自动重试并在空间恢复后无缝自愈
-  function save(state) {
-    if (state) {
-      currentState = state;
-    }
+  function persistCurrentState(immediate) {
     if (!currentState) {
       currentState = createEmptyState();
     }
@@ -1502,7 +1634,7 @@
     currentState.schemaVersion = SCHEMA_VERSION;
     var serialized = JSON.stringify(currentState);
     if (TT.native && typeof TT.native.backupStateJson === 'function') {
-      TT.native.backupStateJson(serialized);
+      TT.native.backupStateJson(serialized, Boolean(immediate));
     }
     try {
       window.localStorage.setItem(STORAGE_KEY, serialized);
@@ -1518,6 +1650,43 @@
         } catch (cbErr) {}
       }
       return false;
+    }
+  }
+
+  // 保存当前状态到 localStorage；支持 batch 合并写盘与 destructive/bulk 立即刷盘备份
+  function save(state, opts) {
+    if (state) {
+      currentState = state;
+    }
+    if (!currentState) {
+      currentState = createEmptyState();
+    }
+    syncActiveTermFromTopLevel(currentState);
+    currentState.schemaVersion = SCHEMA_VERSION;
+    bumpStateVersion();
+    var immediate = Boolean(opts === true || (opts && opts.immediate));
+    if (batchDepth > 0) {
+      batchDirty = true;
+      if (immediate) batchImmediate = true;
+      return true;
+    }
+    return persistCurrentState(immediate);
+  }
+
+  // 可重入批处理：将复合操作中的多次 save() 合并为最外层退出时单次落盘
+  function batch(fn) {
+    if (typeof fn !== 'function') return undefined;
+    batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      batchDepth -= 1;
+      if (batchDepth === 0 && batchDirty) {
+        batchDirty = false;
+        var immediate = batchImmediate;
+        batchImmediate = false;
+        persistCurrentState(immediate);
+      }
     }
   }
 
@@ -1577,10 +1746,47 @@
     return cloneDateCourseMap(ensureLoaded().makeupCheckins);
   }
 
+  // 只读缓存状态引用（与 getStateSnapshot 同结构，仅在 stateVersion 变更时重建；调用方不可修改）
+  function getStateRef() {
+    var s = ensureLoaded();
+    if (cachedStateRef && cachedStateRefVersion === stateVersion) {
+      return cachedStateRef;
+    }
+    var rawTerms = Array.isArray(s.terms) ? s.terms : [];
+    var termRefs = new Array(rawTerms.length);
+    for (var i = 0; i < rawTerms.length; i++) {
+      termRefs[i] = buildTermRefView(rawTerms[i]);
+    }
+    cachedStateRef = {
+      schemaVersion: s.schemaVersion,
+      periods: s.periods,
+      semester: s.semester,
+      courses: s.courses,
+      checkins: s.checkins,
+      makeupCheckins: s.makeupCheckins,
+      homeworks: s.homeworks || [],
+      courseNotes: s.courseNotes || [],
+      remarks: s.remarks || [],
+      activeTermId: s.activeTermId,
+      terms: termRefs,
+      coins: s.coins || 0,
+      decorations: s.decorations || [],
+      studySessions: s.studySessions || [],
+      activeStudy: s.activeStudy || null,
+      campusRuns: s.campusRuns || [],
+      canteenOptions: s.canteenOptions || DEFAULT_CANTEEN_OPTIONS,
+      canteenSpins: s.canteenSpins || 0,
+      lastSummaryDate: s.lastSummaryDate || '',
+      nickname: s.nickname || '',
+      onboardingSeen: Boolean(s.onboardingSeen)
+    };
+    cachedStateRefVersion = stateVersion;
+    return cachedStateRef;
+  }
+
   function getStateSnapshot() {
     var s = ensureLoaded();
-    syncActiveTermFromTopLevel(s);
-    var sem = sanitizeSemester(s.semester);
+    var sem = s.semester || sanitizeSemester(null);
     return {
       schemaVersion: s.schemaVersion,
       periods: clonePeriods(s.periods),
@@ -1652,22 +1858,24 @@
     return dates;
   }
 
-  // 轻量周次计算（不分配 weekDates 数组，供渲染/状态机/成长高频调用）
+  // 轻量周次计算（缓存开学日期 UTC 毫秒，O(1) 整数运算，零正则/split/Date 分配）
   function getSemesterWeekMeta(date, semesterOverride) {
-    var sem = sanitizeSemester(semesterOverride || ensureLoaded().semester);
+    var rawSem = semesterOverride || ensureLoaded().semester;
+    var rawTotal = rawSem ? rawSem.totalWeeks : 20;
+    var total = typeof rawTotal === 'number' ? Math.floor(rawTotal) : parseInt(rawTotal, 10);
+    if (!(total >= 1 && total <= 30)) total = 20;
+    var info = resolveSemesterStartInfo(rawSem && rawSem.startDate);
     var d = date && typeof date.getTime === 'function' ? date : new Date();
-    var start = parseYMD(sem.startDate);
     var targetUtc = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
-    var startUtc = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
-    var diffDays = Math.floor((targetUtc - startUtc) / 86400000);
+    var diffDays = Math.floor((targetUtc - info.startUtcMs) / DAY_MS);
     var rawWeek = Math.floor(diffDays / 7) + 1;
-    var clampedWeek = Math.max(1, Math.min(sem.totalWeeks, rawWeek));
+    var clampedWeek = rawWeek < 1 ? 1 : (rawWeek > total ? total : rawWeek);
     return {
       rawWeek: rawWeek,
       weekNum: clampedWeek,
-      inRange: rawWeek >= 1 && rawWeek <= sem.totalWeeks,
-      totalWeeks: sem.totalWeeks,
-      startDate: sem.startDate
+      inRange: rawWeek >= 1 && rawWeek <= total,
+      totalWeeks: total,
+      startDate: info.normalized
     };
   }
 
@@ -1780,7 +1988,13 @@
   }
 
   function getDecorations() {
-    return getStateSnapshot().decorations;
+    var list = ensureLoaded().decorations || [];
+    var out = new Array(list.length);
+    for (var i = 0; i < list.length; i++) {
+      var d = list[i];
+      out[i] = { id: d.id, type: d.type, x: d.x, y: d.y };
+    }
+    return out;
   }
 
   function addDecoration(type, x, y) {
@@ -1845,7 +2059,13 @@
   }
 
   function getCampusRuns() {
-    return getStateSnapshot().campusRuns;
+    var list = ensureLoaded().campusRuns || [];
+    var out = new Array(list.length);
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      out[i] = { id: r.id, date: r.date, km: r.km };
+    }
+    return out;
   }
 
   function addCampusRun(dateKey, km) {
@@ -1875,7 +2095,15 @@
   }
 
   function getActiveStudy() {
-    return getStateSnapshot().activeStudy;
+    var st = ensureLoaded().activeStudy;
+    if (!st) return null;
+    return {
+      state: st.state,
+      startedAt: st.startedAt,
+      phaseStartedAt: st.phaseStartedAt,
+      accumulatedFocusMs: st.accumulatedFocusMs,
+      accumulatedBreakMs: st.accumulatedBreakMs
+    };
   }
 
   function setActiveStudy(sessionObj) {
@@ -1886,7 +2114,8 @@
   }
 
   function getCanteenOptions() {
-    return getStateSnapshot().canteenOptions;
+    var list = ensureLoaded().canteenOptions;
+    return (Array.isArray(list) ? list : DEFAULT_CANTEEN_OPTIONS).slice();
   }
 
   function setCanteenOptions(list) {
@@ -2102,7 +2331,7 @@
       }
     }
     if (mode === 'replace' || addedCount > 0 || periodsSynced) {
-      save(state);
+      save(state, { immediate: true });
     }
     return {
       addedCount: addedCount,
@@ -2113,22 +2342,52 @@
   }
 
   // ==================== 多学期课表存档与无缝衔接 API ====================
+  function getTermMeta(termId) {
+    if (!termId) return null;
+    var s = ensureLoaded();
+    var target = findTermById(s.terms, termId);
+    return target ? buildTermMeta(target) : null;
+  }
+
+  function getActiveTermMeta() {
+    var s = ensureLoaded();
+    var active = findTermById(s.terms, s.activeTermId) || (s.terms && s.terms[0]);
+    return active ? buildTermMeta(active) : null;
+  }
+
+  function getAdjacentTermMeta(termId) {
+    var s = ensureLoaded();
+    var terms = s.terms || [];
+    var targetId = termId || s.activeTermId;
+    var idx = -1;
+    for (var i = 0; i < terms.length; i++) {
+      if (terms[i] && terms[i].id === targetId) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx === -1) idx = 0;
+    return {
+      prev: idx > 0 ? buildTermMeta(terms[idx - 1]) : null,
+      next: idx >= 0 && idx + 1 < terms.length ? buildTermMeta(terms[idx + 1]) : null,
+      index: idx,
+      total: terms.length
+    };
+  }
+
   function getTerms() {
     var s = ensureLoaded();
-    syncActiveTermFromTopLevel(s);
     return s.terms.map(cloneTermRecord);
   }
 
   function getActiveTerm() {
     var s = ensureLoaded();
-    syncActiveTermFromTopLevel(s);
     var active = findTermById(s.terms, s.activeTermId) || s.terms[0];
     return active ? cloneTermRecord(active) : null;
   }
 
   function getAdjacentTerms() {
     var s = ensureLoaded();
-    syncActiveTermFromTopLevel(s);
     var idx = -1;
     for (var i = 0; i < s.terms.length; i++) {
       if (s.terms[i].id === s.activeTermId) {
@@ -2148,7 +2407,6 @@
   // 计算指定日期自然对应的当前学期（优先正在进行中的学期；若当前学期已结课则自动衔接至下一个待开课学期）
   function findNaturalTermForDate(refDate) {
     var s = ensureLoaded();
-    syncActiveTermFromTopLevel(s);
     var now = refDate && typeof refDate.getTime === 'function' ? refDate : new Date();
     var terms = s.terms || [];
     if (terms.length === 0) return { term: null, reason: null };
@@ -2167,7 +2425,7 @@
       }
     }
     if (inRangeWithCourses) {
-      return { term: cloneTermRecord(inRangeWithCourses), reason: 'in_range' };
+      return { term: buildTermMeta(inRangeWithCourses), reason: 'in_range' };
     }
 
     // 2. 若当前激活学期已经结课（rawWeek > totalWeeks），自动寻找下一个最近的待开课有课学期
@@ -2179,13 +2437,13 @@
         if (!cand || cand.id === active.id || !cand.courses || cand.courses.length === 0) continue;
         var cMeta = getSemesterWeekMeta(now, cand.semester);
         if (cMeta.rawWeek < 1) {
-          return { term: cloneTermRecord(cand), reason: 'upcoming_after_end' };
+          return { term: buildTermMeta(cand), reason: 'upcoming_after_end' };
         }
       }
     }
 
     if (inRangeAny) {
-      return { term: cloneTermRecord(inRangeAny), reason: 'in_range' };
+      return { term: buildTermMeta(inRangeAny), reason: 'in_range' };
     }
     return { term: null, reason: null };
   }
@@ -2303,7 +2561,7 @@
       s.activeTermId = s.terms[nextIdx].id;
       applyActiveTermToTopLevel(s);
     }
-    save(s);
+    save(s, { immediate: true });
     return { ok: true, removed: removed, activeTerm: getActiveTerm() };
   }
 
@@ -2458,7 +2716,7 @@
     }
     applyActiveTermToTopLevel(s);
     s.periodsAutoSynced = true;
-    save(s);
+    save(s, { immediate: true });
 
     return {
       ok: true,
@@ -2573,7 +2831,7 @@
     state.courses = DEMO_COURSES.map(cloneCourse);
     state.checkins = {};
     state.makeupCheckins = {};
-    save(state);
+    save(state, { immediate: true });
     return getCourses();
   }
 
@@ -2690,38 +2948,91 @@
     return false;
   }
 
-  function markHomeworkNotified(termId, hwId, flags) {
-    if (!hwId || !flags) return false;
+  function markHomeworksNotifiedBatch(items) {
+    if (!Array.isArray(items) || items.length === 0) return 0;
     var state = ensureLoaded();
-    syncActiveTermFromTopLevel(state);
-    var changed = false;
-    var targetTerm = termId ? findTermById(state.terms, termId) : null;
-    var searchTerms = targetTerm ? [targetTerm] : (state.terms || []);
-    for (var t = 0; t < searchTerms.length; t++) {
-      var list = searchTerms[t].homeworks || [];
-      for (var i = 0; i < list.length; i++) {
-        if (list[i].id === hwId) {
-          if (flags.notified24h && !list[i].notified24h) {
-            list[i].notified24h = true;
-            changed = true;
-          }
-          if (flags.notifiedOverdue && !list[i].notifiedOverdue) {
-            list[i].notifiedOverdue = true;
-            changed = true;
-          }
-          if (searchTerms[t].id === state.activeTermId && Array.isArray(state.homeworks)) {
-            for (var k = 0; k < state.homeworks.length; k++) {
-              if (state.homeworks[k].id === hwId) {
-                state.homeworks[k].notified24h = list[i].notified24h;
-                state.homeworks[k].notifiedOverdue = list[i].notifiedOverdue;
+    var terms = state.terms || [];
+    var changedCount = 0;
+
+    for (var m = 0; m < items.length; m++) {
+      var item = items[m];
+      if (!item) continue;
+      var hwId = item.id || item.hwId;
+      if (!hwId) continue;
+      var mark24h = item.type === '24h' || Boolean(item.flags && item.flags.notified24h) || Boolean(item.notified24h);
+      var markOverdue = item.type === 'overdue' || Boolean(item.flags && item.flags.notifiedOverdue) || Boolean(item.notifiedOverdue);
+      if (!mark24h && !markOverdue) continue;
+
+      var targetTerm = item.termId ? findTermById(terms, item.termId) : null;
+      var searchTerms = targetTerm ? [targetTerm] : terms;
+      for (var t = 0; t < searchTerms.length; t++) {
+        var termObj = searchTerms[t];
+        var list = (termObj && termObj.homeworks) || [];
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].id === hwId) {
+            var itemChanged = false;
+            if (mark24h && !list[i].notified24h) {
+              list[i].notified24h = true;
+              itemChanged = true;
+            }
+            if (markOverdue && !list[i].notifiedOverdue) {
+              list[i].notifiedOverdue = true;
+              itemChanged = true;
+            }
+            if (itemChanged) {
+              changedCount += 1;
+            }
+            if (termObj.id === state.activeTermId && Array.isArray(state.homeworks) && state.homeworks !== list) {
+              for (var k = 0; k < state.homeworks.length; k++) {
+                if (state.homeworks[k].id === hwId) {
+                  state.homeworks[k].notified24h = list[i].notified24h;
+                  state.homeworks[k].notifiedOverdue = list[i].notifiedOverdue;
+                }
               }
             }
           }
         }
       }
     }
-    if (changed) save(state);
-    return changed;
+
+    if (changedCount > 0) {
+      save(state);
+    }
+    return changedCount;
+  }
+
+  function markHomeworkNotified(termId, hwId, flags) {
+    if (!hwId || !flags) return false;
+    return markHomeworksNotifiedBatch([{ id: hwId, termId: termId, flags: flags }]) > 0;
+  }
+
+  // 返回所有学期未完成作业中最早的未提醒阈值时间戳（dueAt - 24h 或 dueAt），无则返回 Infinity；按 stateVersion 缓存
+  function getNextHomeworkAlertMs() {
+    var state = ensureLoaded();
+    if (cachedNextHwAlertVersion === stateVersion) {
+      return cachedNextHwAlertMs;
+    }
+    var earliest = Infinity;
+    var terms = Array.isArray(state.terms) && state.terms.length > 0
+      ? state.terms
+      : [{ homeworks: state.homeworks || [] }];
+    for (var t = 0; t < terms.length; t++) {
+      var hws = terms[t] && Array.isArray(terms[t].homeworks) ? terms[t].homeworks : [];
+      for (var i = 0; i < hws.length; i++) {
+        var hw = hws[i];
+        if (!hw || hw.completed || !hw.dueAt) continue;
+        if (!hw.notifiedOverdue) {
+          if (hw.dueAt < earliest) earliest = hw.dueAt;
+          if (!hw.notified24h) {
+            var t24 = hw.dueAt - DAY_MS;
+            if (t24 < earliest) earliest = t24;
+          }
+        }
+      }
+    }
+    cachedNextHwAlertMs = earliest;
+    cachedNextHwAlertVersion = stateVersion;
+    return earliest;
   }
 
   function getCourseNotes() {
@@ -2989,7 +3300,7 @@
       state.terms = [active];
       state.activeTermId = active.id;
     }
-    save(state);
+    save(state, { immediate: true });
     return true;
   }
 
@@ -2997,6 +3308,9 @@
     STORAGE_KEY: STORAGE_KEY,
     load: load,
     save: save,
+    batch: batch,
+    getStateVersion: getStateVersion,
+    getStateRef: getStateRef,
     addCourse: addCourse,
     updateCourse: updateCourse,
     importCourses: importCourses,
@@ -3008,6 +3322,9 @@
     findTermKeyByLabel: findTermKeyByLabel,
     suggestTermStartDate: suggestTermStartDate,
     suggestCompanionTermKey: suggestCompanionTermKey,
+    getTermMeta: getTermMeta,
+    getActiveTermMeta: getActiveTermMeta,
+    getAdjacentTermMeta: getAdjacentTermMeta,
     getTerms: getTerms,
     getActiveTerm: getActiveTerm,
     getAdjacentTerms: getAdjacentTerms,
@@ -3071,6 +3388,8 @@
     toggleHomeworkCompleted: toggleHomeworkCompleted,
     removeHomework: removeHomework,
     markHomeworkNotified: markHomeworkNotified,
+    markHomeworksNotifiedBatch: markHomeworksNotifiedBatch,
+    getNextHomeworkAlertMs: getNextHomeworkAlertMs,
     getCourseNotes: getCourseNotes,
     addCourseNote: addCourseNote,
     updateCourseNote: updateCourseNote,

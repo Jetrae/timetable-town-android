@@ -170,8 +170,22 @@
     return groups;
   }
 
+  // 预计算建筑立体明暗调色板（在 computeLayout 中算一次，绘制帧零 shadeHex 开销）
+  function computeBuildingPalette(color, size) {
+    var wall = color || '#e76f51';
+    var isLarge = size === 'large';
+    return {
+      wall: wall,
+      wallLight: shadeHex(wall, 1.15),
+      wallDark: shadeHex(wall, 0.82),
+      roof: shadeHex(wall, isLarge ? 0.64 : 0.65),
+      roofLight: shadeHex(wall, 0.78),
+      roofDark: shadeHex(wall, isLarge ? 0.46 : 0.48)
+    };
+  }
+
   // 基于稳定哈希把建筑分配到网格：<=11 门走固定黄金地块；>11 门切换为无重叠自适应网格（支持 60+ 门不重合）
-  function computeLayout(courses) {
+  function computeLayoutUncached(courses) {
     var groups = groupCoursesByName(courses);
     var buildings = [];
 
@@ -195,6 +209,7 @@
           key: grp.key,
           name: grp.name,
           color: grp.color,
+          palette: computeBuildingPalette(grp.color, grp.size),
           courses: grp.courses,
           locations: grp.locations,
           totalPeriods: grp.totalPeriods,
@@ -373,6 +388,7 @@
             key: gItem.key,
             name: gItem.name,
             color: gItem.color,
+            palette: computeBuildingPalette(gItem.color, gItem.size),
             courses: gItem.courses,
             locations: gItem.locations,
             totalPeriods: gItem.totalPeriods,
@@ -409,6 +425,8 @@
   }
 
   // ==================== 像素绘制工具 ====================
+  var EMPTY_ARRAY = [];
+  var PIXEL_THROTTLE_SEC = 0.14; // ~7.1Hz 量化分桶（匹配 3.2–5Hz 环境像素动画，高清小人与雨层保持原生 vsync）
   var pixelBuffer = null;
 
   function getPixelBuffer() {
@@ -423,23 +441,101 @@
   var staticGroundBuffer = null;
   var labelCacheCanvas = null;
   var labelCacheKey = '';
+  var labelCacheFast = {
+    valid: false,
+    targetW: 0,
+    targetH: 0,
+    cssWidth: 0,
+    dpr: 0,
+    stateVersion: -1,
+    coursesRef: null,
+    coursesLen: -1,
+    buildingsRef: null,
+    isEmpty: false,
+    isNight: false,
+    dayPhaseName: '',
+    hoveredKey: '',
+    activeCourseKey: '',
+    readOnly: false,
+    growthMapRef: null
+  };
+
+  var layoutCacheRef = null;
+  var layoutCacheLen = -1;
   var layoutCacheSig = '';
   var layoutCacheValue = null;
 
+  var sortedDecosRef = null;
+  var sortedDecosLen = -1;
+  var sortedDecosVer = -1;
+  var sortedDecosCache = EMPTY_ARRAY;
+
+  var pixelBufCache = {
+    valid: false,
+    animBucket: -1,
+    stateVersion: -1,
+    coursesRef: null,
+    coursesLen: -1,
+    buildingsRef: null,
+    decosRef: null,
+    decosLen: -1,
+    growthMapRef: null,
+    dayPhaseName: '',
+    lightsOn: false,
+    isSleepTime: false,
+    weatherType: '',
+    hoveredKey: '',
+    activeCourseKey: '',
+    placingActive: false,
+    ppType: '',
+    ppX: -9999,
+    ppY: -9999,
+    ppValid: false,
+    hadLevelUpFx: false
+  };
+
   function getCachedLayout(courses) {
-    var list = Array.isArray(courses) ? courses : [];
+    var list = Array.isArray(courses) ? courses : EMPTY_ARRAY;
+    if (layoutCacheValue && list === layoutCacheRef && list.length === layoutCacheLen) {
+      return layoutCacheValue;
+    }
     var sig = String(list.length);
     for (var i = 0; i < list.length; i++) {
       var c = list[i];
       if (!c) continue;
-      sig += '|' + c.id + ':' + (c.name || '') + ':' + c.startPeriod + '-' + c.endPeriod + ':' + (c.color || '');
+      sig += '|' + c.id + ':' + (c.name || '') + ':' + (c.day || 0) + ':' +
+        c.startPeriod + '-' + c.endPeriod + ':' + (c.color || '') + ':' +
+        (c.location || '') + ':' + (c.startWeek || 1) + '-' + (c.endWeek || 20) + ':' +
+        (c.weekType || 'all') + ':' + (c.customStart || '') + '-' + (c.customEnd || '') + ':' +
+        (c.teacher || '') + ':' + (c.credits || '') + ':' + (c.notes || '');
     }
-    if (sig === layoutCacheSig && layoutCacheValue) {
+    if (layoutCacheValue && sig === layoutCacheSig) {
+      layoutCacheRef = list;
+      layoutCacheLen = list.length;
       return layoutCacheValue;
     }
+    layoutCacheRef = list;
+    layoutCacheLen = list.length;
     layoutCacheSig = sig;
-    layoutCacheValue = computeLayout(list);
+    layoutCacheValue = computeLayoutUncached(list);
     return layoutCacheValue;
+  }
+
+  function getSortedDecorations(decos, stateVersion) {
+    if (!Array.isArray(decos) || decos.length === 0) {
+      return EMPTY_ARRAY;
+    }
+    var ver = typeof stateVersion === 'number' ? stateVersion : -1;
+    if (decos === sortedDecosRef && decos.length === sortedDecosLen && ver === sortedDecosVer) {
+      return sortedDecosCache;
+    }
+    sortedDecosRef = decos;
+    sortedDecosLen = decos.length;
+    sortedDecosVer = ver;
+    sortedDecosCache = decos.slice().sort(function (a, b) {
+      return (a ? a.y : 0) - (b ? b.y : 0);
+    });
+    return sortedDecosCache;
   }
 
   function getStaticGroundBuffer() {
@@ -454,16 +550,50 @@
     return staticGroundBuffer;
   }
 
-  function getLabelCacheCanvas(targetW, targetH, buildings, isEmpty, opts, activeCourseKey, isNight, growthMap, dpr) {
+  function getLabelCacheCanvas(targetW, targetH, buildings, isEmpty, opts, activeCourseKey, dayPhase, growthMap, dpr, cssW, courses) {
+    var isNight = dayPhase.phase === 'night';
+    var dayPhaseName = dayPhase.phase || 'day';
+    var stateVer = typeof opts.stateVersion === 'number' ? opts.stateVersion : -1;
+    var hoveredKey = opts.hoveredKey || '';
+    var activeKey = activeCourseKey || '';
+    var readOnly = Boolean(opts.readOnly);
+    var cRef = Array.isArray(courses) ? courses : EMPTY_ARRAY;
+    var cLen = cRef.length;
+
+    // 极速引用/版本号快路径：跳过所有字符串拼接与数组分配
+    if (
+      labelCacheCanvas &&
+      labelCacheFast.valid &&
+      labelCacheCanvas.width === targetW &&
+      labelCacheCanvas.height === targetH &&
+      labelCacheFast.targetW === targetW &&
+      labelCacheFast.targetH === targetH &&
+      labelCacheFast.cssWidth === cssW &&
+      labelCacheFast.dpr === dpr &&
+      labelCacheFast.stateVersion === stateVer &&
+      labelCacheFast.coursesRef === cRef &&
+      labelCacheFast.coursesLen === cLen &&
+      labelCacheFast.buildingsRef === buildings &&
+      labelCacheFast.isEmpty === isEmpty &&
+      labelCacheFast.isNight === isNight &&
+      labelCacheFast.dayPhaseName === dayPhaseName &&
+      labelCacheFast.hoveredKey === hoveredKey &&
+      labelCacheFast.activeCourseKey === activeKey &&
+      labelCacheFast.readOnly === readOnly &&
+      labelCacheFast.growthMapRef === growthMap
+    ) {
+      return labelCacheCanvas;
+    }
+
     var parts = [
       targetW,
       targetH,
       Math.round((dpr || 1) * 100),
       isEmpty ? '1' : '0',
       isNight ? '1' : '0',
-      opts.hoveredKey || '',
-      activeCourseKey || '',
-      opts.readOnly ? '1' : '0'
+      hoveredKey,
+      activeKey,
+      readOnly ? '1' : '0'
     ];
     if (!isEmpty) {
       for (var i = 0; i < buildings.length; i++) {
@@ -475,24 +605,63 @@
     }
     var key = parts.join('|');
     if (labelCacheCanvas && labelCacheKey === key && labelCacheCanvas.width === targetW && labelCacheCanvas.height === targetH) {
+      labelCacheFast.valid = true;
+      labelCacheFast.targetW = targetW;
+      labelCacheFast.targetH = targetH;
+      labelCacheFast.cssWidth = cssW;
+      labelCacheFast.dpr = dpr;
+      labelCacheFast.stateVersion = stateVer;
+      labelCacheFast.coursesRef = cRef;
+      labelCacheFast.coursesLen = cLen;
+      labelCacheFast.buildingsRef = buildings;
+      labelCacheFast.isEmpty = isEmpty;
+      labelCacheFast.isNight = isNight;
+      labelCacheFast.dayPhaseName = dayPhaseName;
+      labelCacheFast.hoveredKey = hoveredKey;
+      labelCacheFast.activeCourseKey = activeKey;
+      labelCacheFast.readOnly = readOnly;
+      labelCacheFast.growthMapRef = growthMap;
       return labelCacheCanvas;
     }
+
     if (!labelCacheCanvas) {
       labelCacheCanvas = document.createElement('canvas');
     }
-    labelCacheCanvas.width = targetW;
-    labelCacheCanvas.height = targetH;
-    var lctx = labelCacheCanvas.getContext('2d');
-    lctx.clearRect(0, 0, targetW, targetH);
+    var lctx;
+    if (labelCacheCanvas.width !== targetW || labelCacheCanvas.height !== targetH) {
+      labelCacheCanvas.width = targetW;
+      labelCacheCanvas.height = targetH;
+      lctx = labelCacheCanvas.getContext('2d');
+    } else {
+      lctx = labelCacheCanvas.getContext('2d');
+      lctx.clearRect(0, 0, targetW, targetH);
+    }
+
     var scaleX = targetW / LOGICAL_W;
     var scaleY = targetH / LOGICAL_H;
     if (isEmpty) {
-      drawFacilityLabels(lctx, scaleX, scaleY, opts.hoveredKey, isNight, dpr);
-      drawEmptySignText(lctx, scaleX, scaleY, dpr, Boolean(opts.readOnly));
+      drawFacilityLabels(lctx, scaleX, scaleY, hoveredKey, isNight, dpr);
+      drawEmptySignText(lctx, scaleX, scaleY, dpr, readOnly);
     } else {
-      drawBuildingLabels(lctx, buildings, scaleX, scaleY, opts.hoveredKey, activeCourseKey, isNight, growthMap, dpr);
+      drawBuildingLabels(lctx, buildings, scaleX, scaleY, hoveredKey, activeKey, isNight, growthMap, dpr);
     }
     labelCacheKey = key;
+    labelCacheFast.valid = true;
+    labelCacheFast.targetW = targetW;
+    labelCacheFast.targetH = targetH;
+    labelCacheFast.cssWidth = cssW;
+    labelCacheFast.dpr = dpr;
+    labelCacheFast.stateVersion = stateVer;
+    labelCacheFast.coursesRef = cRef;
+    labelCacheFast.coursesLen = cLen;
+    labelCacheFast.buildingsRef = buildings;
+    labelCacheFast.isEmpty = isEmpty;
+    labelCacheFast.isNight = isNight;
+    labelCacheFast.dayPhaseName = dayPhaseName;
+    labelCacheFast.hoveredKey = hoveredKey;
+    labelCacheFast.activeCourseKey = activeKey;
+    labelCacheFast.readOnly = readOnly;
+    labelCacheFast.growthMapRef = growthMap;
     return labelCacheCanvas;
   }
 
@@ -747,16 +916,16 @@
     }
     ctx.stroke();
 
-    // 地面水花涟漪（连续淡出，无闪烁突兀感）
-    var splashBase = isNight ? '196, 222, 250' : '236, 248, 255';
+    // 地面水花涟漪（连续淡出，使用 globalAlpha + 常量色值避免每帧 rgba 字符串分配）
+    ctx.fillStyle = isNight ? '#c4defa' : '#ecf8ff';
+    var splashMaxAlpha = isNight ? 0.36 : 0.5;
+    var rh = Math.max(1, 0.7 * sy);
     for (var s = 0; s < 14; s++) {
       var cycle = (t * 1.6 + s * 0.47) % 1;
       var rx = ((s * 53 + 21) % (LOGICAL_W - 20)) + 10;
       var ry = 108 + ((s * 29) % 116);
-      var alpha = (1 - cycle) * (isNight ? 0.36 : 0.5);
+      ctx.globalAlpha = (1 - cycle) * splashMaxAlpha;
       var rw = (1.0 + cycle * 3.4) * sx;
-      var rh = Math.max(1, 0.7 * sy);
-      ctx.fillStyle = 'rgba(' + splashBase + ', ' + alpha.toFixed(3) + ')';
       ctx.fillRect(rx * sx - rw * 0.5, ry * sy, rw, rh);
     }
 
@@ -1342,6 +1511,28 @@
     ctx.restore();
   }
 
+  // 共享 88×88 离屏画布懒渲染并缓存 10 种装饰的静态 PNG DataURL，避免商店/弹窗反复创建 GPU canvas
+  var decoPreviewCanvas = null;
+  var decoPreviewUrlCache = Object.create(null);
+
+  function getDecorationPreviewDataUrl(type) {
+    var key = String(type || '');
+    if (!key) return '';
+    if (decoPreviewUrlCache[key]) {
+      return decoPreviewUrlCache[key];
+    }
+    if (typeof document === 'undefined') return '';
+    if (!decoPreviewCanvas) {
+      decoPreviewCanvas = document.createElement('canvas');
+      decoPreviewCanvas.width = 88;
+      decoPreviewCanvas.height = 88;
+    }
+    drawDecorationPreview(decoPreviewCanvas, key);
+    var url = decoPreviewCanvas.toDataURL('image/png');
+    decoPreviewUrlCache[key] = url;
+    return url;
+  }
+
   // 绘制左下角固定建筑：宿舍（22:00–06:30 熄灯，傍晚与晚间未熄灯前亮暖灯）
   function drawDormitory(ctx, dayPhase, litList, isHovered) {
     var cx = DORM_SLOT.cx;
@@ -1571,12 +1762,13 @@
     var extraH = level >= 2 ? 6 : 0;
     var x = Math.round(b.cx - 14);
     var y = Math.round(b.baseY - 24 - extraH);
-    var wall = b.color;
-    var wallLight = shadeHex(wall, 1.15);
-    var wallDark = shadeHex(wall, 0.82);
-    var roof = shadeHex(wall, 0.65);
-    var roofLight = shadeHex(wall, 0.78);
-    var roofDark = shadeHex(wall, 0.48);
+    var pal = b.palette || computeBuildingPalette(b.color, 'small');
+    var wall = pal.wall;
+    var wallLight = pal.wallLight;
+    var wallDark = pal.wallDark;
+    var roof = pal.roof;
+    var roofLight = pal.roofLight;
+    var roofDark = pal.roofDark;
 
     // 投影与地基
     px(ctx, x - 1, b.baseY - 1, 30, 3, '#5c9346');
@@ -1631,12 +1823,13 @@
     var extraH = level >= 2 ? 6 : 0;
     var x = Math.round(b.cx - 17);
     var y = Math.round(b.baseY - 30 - extraH);
-    var wall = b.color;
-    var wallLight = shadeHex(wall, 1.15);
-    var wallDark = shadeHex(wall, 0.82);
-    var roof = shadeHex(wall, 0.65);
-    var roofLight = shadeHex(wall, 0.78);
-    var roofDark = shadeHex(wall, 0.48);
+    var pal = b.palette || computeBuildingPalette(b.color, 'medium');
+    var wall = pal.wall;
+    var wallLight = pal.wallLight;
+    var wallDark = pal.wallDark;
+    var roof = pal.roof;
+    var roofLight = pal.roofLight;
+    var roofDark = pal.roofDark;
 
     // 投影与石材基座
     px(ctx, x - 1, b.baseY - 1, 36, 3, '#5c9346');
@@ -1696,12 +1889,13 @@
     var extraH = level >= 2 ? 5 : 0;
     var x = Math.round(b.cx - 19);
     var y = Math.round(b.baseY - 38 - extraH);
-    var wall = b.color;
-    var wallLight = shadeHex(wall, 1.15);
-    var wallDark = shadeHex(wall, 0.82);
-    var roof = shadeHex(wall, 0.64);
-    var roofLight = shadeHex(wall, 0.78);
-    var roofDark = shadeHex(wall, 0.46);
+    var pal = b.palette || computeBuildingPalette(b.color, 'large');
+    var wall = pal.wall;
+    var wallLight = pal.wallLight;
+    var wallDark = pal.wallDark;
+    var roof = pal.roof;
+    var roofLight = pal.roofLight;
+    var roofDark = pal.roofDark;
 
     // 投影与双阶台阶
     px(ctx, x - 1, b.baseY - 1, 40, 3, '#5c9346');
@@ -1779,7 +1973,7 @@
     var level = growthInfo && growthInfo.levelInfo ? growthInfo.levelInfo.level : 1;
     var hasWeeds = Boolean(growthInfo && growthInfo.hasWeeds);
     var scale = b.drawScale || 1;
-    var localLit = scale < 1 ? [] : litList;
+    var localLit = (litList && scale < 1) ? [] : litList;
 
     drawDoorstepPath(ctx, b);
 
@@ -1990,11 +2184,11 @@
     ctx.fillText(readOnly ? '对方暂未添加课程' : '点击牌子添加第一门课', cx, Math.round(128 * scaleY));
   }
 
-  // 主渲染入口：可复用在交互视图与海报导出中（已优化为 60fps 离屏缓存管线）
+  // 主渲染入口：可复用在交互视图与海报导出中（已优化为 60fps 离屏缓存 + 7Hz 像素缓冲节流管线）
   function render(canvas, state, options) {
     if (!canvas || !canvas.getContext) return { buildings: [], isEmpty: true };
     var opts = options || {};
-    var courses = state && Array.isArray(state.courses) ? state.courses : [];
+    var courses = state && Array.isArray(state.courses) ? state.courses : EMPTY_ARRAY;
     var buildings = getCachedLayout(courses);
     var isEmpty = buildings.length === 0;
     var dayPhase = resolveDayPhase(opts);
@@ -2004,113 +2198,194 @@
     var winMode = dayPhase.lightsOn ? 'lit' : 'day';
     var activeCourseKey = opts.activeCourseKey || null;
     var animTime = opts.animTime || 0;
+    var isPoster = !!(opts.posterMode || (opts.width && opts.height && opts.useLabelCache !== true));
 
     // 交互视图限制 DPR 至 2.5，兼顾 560dpi 超清锐度与 GPU 显存开销（海报导出则按调用方指定 DPR）
-    var dpr = opts.dpr || Math.min(window.devicePixelRatio || 1, 2.5);
-    var cssW = opts.width || canvas.clientWidth || 640;
-    var cssH = opts.height || Math.round(cssW * LOGICAL_H / LOGICAL_W);
+    var dpr = opts.dpr || Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2.5);
+    var cssW;
+    if (opts.cssWidth > 0) {
+      cssW = opts.cssWidth;
+    } else if (opts.width > 0) {
+      cssW = opts.width;
+    } else {
+      cssW = canvas.clientWidth || 640;
+    }
+    var cssH = opts.height > 0 ? opts.height : Math.round(cssW * LOGICAL_H / LOGICAL_W);
     var targetW = Math.max(LOGICAL_W, Math.round(cssW * dpr));
     var targetH = Math.max(LOGICAL_H, Math.round(cssH * dpr));
 
-    if (canvas.width !== targetW || canvas.height !== targetH) {
+    var canvasResized = canvas.width !== targetW || canvas.height !== targetH;
+    if (canvasResized) {
       canvas.width = targetW;
       canvas.height = targetH;
     }
 
-    // 1. 先在 320×240 离屏缓冲绘制像素艺术（草地/小路/绿树直接复用静态缓存）
+    // 1. 320×240 像素艺术离屏缓冲：节流至 ~7Hz，但状态/交互/天气/昼夜/升级特效/尺寸变化或海报模式立即直通重绘
     var buf = getPixelBuffer();
-    var bctx = buf.getContext('2d');
-    bctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+    var rawDecos = state && Array.isArray(state.decorations) ? state.decorations : EMPTY_ARRAY;
+    var stateVer = typeof opts.stateVersion === 'number' ? opts.stateVersion : -1;
+    var hoveredKey = opts.hoveredKey || '';
+    var activeKey = activeCourseKey || '';
+    var dayPhaseName = dayPhase.phase || 'day';
+    var lightsOn = Boolean(dayPhase.lightsOn);
+    var isSleepTime = Boolean(dayPhase.isSleepTime);
+    var weatherType = weather.type || 'sunny';
+    var pp = opts.placingPreview;
+    var placingActive = Boolean(opts.placingMode || pp);
+    var ppType = pp ? (pp.type || '') : '';
+    var ppX = pp ? Math.round(pp.x) : -9999;
+    var ppY = pp ? Math.round(pp.y) : -9999;
+    var ppValid = pp ? (pp.valid !== false) : false;
+    var hasLevelUpFx = Boolean(opts.levelUpFx && opts.levelUpFx.courseName && !isEmpty);
+    var animBucket = Math.floor(animTime / PIXEL_THROTTLE_SEC);
 
-    drawSkyAndHills(bctx, dayPhase, weather, animTime);
-    bctx.drawImage(getStaticGroundBuffer(), 0, 0);
+    var needPixelRedraw =
+      isPoster ||
+      Boolean(opts.forceFullRedraw) ||
+      canvasResized ||
+      !pixelBufCache.valid ||
+      hasLevelUpFx ||
+      pixelBufCache.hadLevelUpFx ||
+      pixelBufCache.animBucket !== animBucket ||
+      pixelBufCache.stateVersion !== stateVer ||
+      pixelBufCache.coursesRef !== courses ||
+      pixelBufCache.coursesLen !== courses.length ||
+      pixelBufCache.buildingsRef !== buildings ||
+      pixelBufCache.decosRef !== rawDecos ||
+      pixelBufCache.decosLen !== rawDecos.length ||
+      pixelBufCache.growthMapRef !== growthMap ||
+      pixelBufCache.dayPhaseName !== dayPhaseName ||
+      pixelBufCache.lightsOn !== lightsOn ||
+      pixelBufCache.isSleepTime !== isSleepTime ||
+      pixelBufCache.weatherType !== weatherType ||
+      pixelBufCache.hoveredKey !== hoveredKey ||
+      pixelBufCache.activeCourseKey !== activeKey ||
+      pixelBufCache.placingActive !== placingActive ||
+      pixelBufCache.ppType !== ppType ||
+      pixelBufCache.ppX !== ppX ||
+      pixelBufCache.ppY !== ppY ||
+      pixelBufCache.ppValid !== ppValid;
 
-    var litWindows = [];
-    drawLibrary(bctx, dayPhase, litWindows, opts.hoveredKey === '__library__');
-    drawCanteen(bctx, dayPhase, litWindows, opts.hoveredKey === '__canteen__', animTime);
-    drawDormitory(bctx, dayPhase, litWindows, opts.hoveredKey === '__dorm__');
-    drawPlayground(bctx, opts.hoveredKey === '__playground__');
+    if (needPixelRedraw) {
+      var bctx = buf.getContext('2d');
+      bctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
 
-    if (isEmpty) {
-      drawEmptyLotAndSign(bctx, opts.hoveredKey === '__empty_sign__');
-    } else {
-      for (var i = 0; i < buildings.length; i++) {
-        var b = buildings[i];
-        var bGrowth = Object.prototype.hasOwnProperty.call(growthMap, b.key) ? growthMap[b.key] : null;
-        drawBuilding(
+      drawSkyAndHills(bctx, dayPhase, weather, animTime);
+      bctx.drawImage(getStaticGroundBuffer(), 0, 0);
+
+      var litWindows = lightsOn ? [] : null;
+      drawLibrary(bctx, dayPhase, litWindows, hoveredKey === '__library__');
+      drawCanteen(bctx, dayPhase, litWindows, hoveredKey === '__canteen__', animTime);
+      drawDormitory(bctx, dayPhase, litWindows, hoveredKey === '__dorm__');
+      drawPlayground(bctx, hoveredKey === '__playground__');
+
+      if (isEmpty) {
+        drawEmptyLotAndSign(bctx, hoveredKey === '__empty_sign__');
+      } else {
+        for (var i = 0; i < buildings.length; i++) {
+          var b = buildings[i];
+          var bGrowth = Object.prototype.hasOwnProperty.call(growthMap, b.key) ? growthMap[b.key] : null;
+          drawBuilding(
+            bctx,
+            b,
+            hoveredKey === b.key,
+            activeKey === b.key,
+            winMode,
+            litWindows,
+            bGrowth,
+            animTime
+          );
+        }
+      }
+
+      // 绘制已放置的小镇装饰（按 y 坐标从上到下排序，引用未变时直接复用排序缓存）
+      var decos = getSortedDecorations(rawDecos, stateVer);
+      for (var dIdx = 0; dIdx < decos.length; dIdx++) {
+        var deco = decos[dIdx];
+        drawDecoration(
           bctx,
-          b,
-          opts.hoveredKey === b.key,
-          activeCourseKey === b.key,
-          winMode,
+          deco,
+          dayPhase,
           litWindows,
-          bGrowth,
-          animTime
+          animTime,
+          hoveredKey === 'deco:' + deco.id,
+          false,
+          true
         );
       }
-    }
 
-    // 绘制已放置的小镇装饰（按 y 坐标从上到下排序）
-    var decos = state && Array.isArray(state.decorations) ? state.decorations.slice() : [];
-    decos.sort(function (a, b) { return a.y - b.y; });
-    for (var dIdx = 0; dIdx < decos.length; dIdx++) {
-      var deco = decos[dIdx];
-      drawDecoration(
-        bctx,
-        deco,
-        dayPhase,
-        litWindows,
-        animTime,
-        opts.hoveredKey === 'deco:' + deco.id,
-        false,
-        true
-      );
-    }
-
-    // 放置/移动预览虚影
-    if (opts.placingPreview) {
-      drawDecoration(
-        bctx,
-        opts.placingPreview,
-        dayPhase,
-        null,
-        animTime,
-        false,
-        true,
-        opts.placingPreview.valid !== false
-      );
-    }
-
-    // 昼夜环境光罩（在草地与建筑上叠加，再重绘亮灯窗户确保夜里灯光通透）
-    if (dayPhase.phase === 'night') {
-      px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(15, 23, 50, 0.36)');
-    } else if (dayPhase.phase === 'dusk') {
-      px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(190, 92, 54, 0.13)');
-    } else if (dayPhase.phase === 'dawn') {
-      px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(255, 206, 155, 0.10)');
-    }
-
-    if (weather.type === 'rainy') {
-      px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(56, 86, 118, 0.12)');
-    }
-
-    // 傍晚与夜晚窗户暖光高亮（不受环境暗罩压暗）
-    if (dayPhase.lightsOn && litWindows.length > 0) {
-      for (var w = 0; w < litWindows.length; w++) {
-        var win = litWindows[w];
-        px(bctx, win.x - 1, win.y - 1, win.w + 2, win.h + 2, 'rgba(255, 224, 122, 0.24)');
-        px(bctx, win.x, win.y, win.w, win.h, '#ffe07a');
-        px(bctx, win.x, win.y, 1, 1, '#fff9db');
+      // 放置/移动预览虚影
+      if (pp) {
+        drawDecoration(
+          bctx,
+          pp,
+          dayPhase,
+          null,
+          animTime,
+          false,
+          true,
+          ppValid
+        );
       }
-    }
 
-    // 建筑升级庆祝星光动画
-    if (opts.levelUpFx && opts.levelUpFx.courseName && !isEmpty) {
-      for (var f = 0; f < buildings.length; f++) {
-        if (buildings[f].key === opts.levelUpFx.courseName) {
-          drawLevelUpSparkles(bctx, buildings[f], opts.levelUpFx.progress || 0);
-          break;
+      // 昼夜环境光罩（在草地与建筑上叠加，再重绘亮灯窗户确保夜里灯光通透）
+      if (dayPhaseName === 'night') {
+        px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(15, 23, 50, 0.36)');
+      } else if (dayPhaseName === 'dusk') {
+        px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(190, 92, 54, 0.13)');
+      } else if (dayPhaseName === 'dawn') {
+        px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(255, 206, 155, 0.10)');
+      }
+
+      if (weatherType === 'rainy') {
+        px(bctx, 0, 44, LOGICAL_W, LOGICAL_H - 44, 'rgba(56, 86, 118, 0.12)');
+      }
+
+      // 傍晚与夜晚窗户暖光高亮（不受环境暗罩压暗）
+      if (lightsOn && litWindows && litWindows.length > 0) {
+        for (var w = 0; w < litWindows.length; w++) {
+          var win = litWindows[w];
+          px(bctx, win.x - 1, win.y - 1, win.w + 2, win.h + 2, 'rgba(255, 224, 122, 0.24)');
+          px(bctx, win.x, win.y, win.w, win.h, '#ffe07a');
+          px(bctx, win.x, win.y, 1, 1, '#fff9db');
         }
+      }
+
+      // 建筑升级庆祝星光动画
+      if (hasLevelUpFx) {
+        for (var f = 0; f < buildings.length; f++) {
+          if (buildings[f].key === opts.levelUpFx.courseName) {
+            drawLevelUpSparkles(bctx, buildings[f], opts.levelUpFx.progress || 0);
+            break;
+          }
+        }
+      }
+
+      if (isPoster) {
+        // 海报主题渲染不污染交互缓冲状态，确保回到小镇立刻刷新
+        pixelBufCache.valid = false;
+      } else {
+        pixelBufCache.valid = true;
+        pixelBufCache.animBucket = animBucket;
+        pixelBufCache.stateVersion = stateVer;
+        pixelBufCache.coursesRef = courses;
+        pixelBufCache.coursesLen = courses.length;
+        pixelBufCache.buildingsRef = buildings;
+        pixelBufCache.decosRef = rawDecos;
+        pixelBufCache.decosLen = rawDecos.length;
+        pixelBufCache.growthMapRef = growthMap;
+        pixelBufCache.dayPhaseName = dayPhaseName;
+        pixelBufCache.lightsOn = lightsOn;
+        pixelBufCache.isSleepTime = isSleepTime;
+        pixelBufCache.weatherType = weatherType;
+        pixelBufCache.hoveredKey = hoveredKey;
+        pixelBufCache.activeCourseKey = activeKey;
+        pixelBufCache.placingActive = placingActive;
+        pixelBufCache.ppType = ppType;
+        pixelBufCache.ppX = ppX;
+        pixelBufCache.ppY = ppY;
+        pixelBufCache.ppValid = ppValid;
+        pixelBufCache.hadLevelUpFx = hasLevelUpFx;
       }
     }
 
@@ -2124,26 +2399,26 @@
     // 3. 在高清层叠加缓存后的中文名牌（仅在状态变化时重绘文字，省去每帧大量文字测量）
     var scaleX = targetW / LOGICAL_W;
     var scaleY = targetH / LOGICAL_H;
-    if (opts.width && opts.height) {
+    if (isPoster) {
       // 海报导出等固定尺寸离屏渲染直接绘制，不污染交互缓存
       if (isEmpty) {
-        drawFacilityLabels(ctx, scaleX, scaleY, opts.hoveredKey, isNight, dpr);
+        drawFacilityLabels(ctx, scaleX, scaleY, hoveredKey, isNight, dpr);
         drawEmptySignText(ctx, scaleX, scaleY, dpr, Boolean(opts.readOnly));
       } else {
-        drawBuildingLabels(ctx, buildings, scaleX, scaleY, opts.hoveredKey, activeCourseKey, isNight, growthMap, dpr);
+        drawBuildingLabels(ctx, buildings, scaleX, scaleY, hoveredKey, activeKey, isNight, growthMap, dpr);
       }
     } else {
-      var labelLayer = getLabelCacheCanvas(targetW, targetH, buildings, isEmpty, opts, activeCourseKey, isNight, growthMap, dpr);
+      var labelLayer = getLabelCacheCanvas(targetW, targetH, buildings, isEmpty, opts, activeKey, dayPhase, growthMap, dpr, cssW, courses);
       ctx.drawImage(labelLayer, 0, 0);
     }
 
-    // 4. 在名牌之上绘制高清连续步态像素小人
+    // 4. 在名牌之上绘制高清连续步态像素小人（全帧率原生 vsync）
     if (opts.walker) {
       drawWalkerSprite(ctx, opts.walker, dayPhase, scaleX, scaleY);
     }
 
-    // 5. 本周小雨时在高清层叠加 60fps 丝滑细雨与水花
-    if (weather.type === 'rainy') {
+    // 5. 本周小雨时在高清层叠加原生 vsync 丝滑细雨与水花
+    if (weatherType === 'rainy') {
       drawRainOverlayHD(ctx, animTime, isNight, scaleX, scaleY);
     }
 
@@ -2189,7 +2464,7 @@
         return { type: 'empty-sign' };
       }
     } else {
-      var buildings = computeLayout(courses);
+      var buildings = getCachedLayout(courses);
       for (var i = buildings.length - 1; i >= 0; i--) {
         var box = buildings[i].hitBox;
         if (lx >= box.x && lx <= box.x + box.w && ly >= box.y && ly <= box.y + box.h) {
@@ -2225,9 +2500,11 @@
     hashString: hashString,
     groupCoursesByName: groupCoursesByName,
     getBuildingDrawBounds: getBuildingDrawBounds,
-    computeLayout: computeLayout,
+    computeLayout: getCachedLayout,
+    getCachedLayout: getCachedLayout,
     clientToLogical: clientToLogical,
     drawDecorationPreview: drawDecorationPreview,
+    getDecorationPreviewDataUrl: getDecorationPreviewDataUrl,
     render: render,
     hitTest: hitTest
   };

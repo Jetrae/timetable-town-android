@@ -41,6 +41,9 @@
     if (!activeOverlay) return false;
     var el = activeOverlay;
     activeOverlay = null;
+    if (typeof el._ttCleanup === 'function') {
+      el._ttCleanup();
+    }
     if (el.parentNode) {
       el.parentNode.removeChild(el);
     }
@@ -51,10 +54,8 @@
     return Boolean(activeOverlay);
   }
 
-  // 创建统一风格的底部抽屉外壳（支持点击遮罩关闭与顶部手柄下滑关闭）
+  // 创建统一风格的底部抽屉外壳（构建完成后通过 shell.mount() 一次性挂载，支持顺滑下拉关闭与回弹）
   function createSheetShell(titleText, badgeText) {
-    closeTop();
-
     var backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop picker-backdrop';
     backdrop.setAttribute('role', 'presentation');
@@ -110,46 +111,166 @@
       if (ev.target === backdrop) closeTop();
     });
 
-    // 顶部手柄下拉关闭手势
+    // 顶部手柄与标题栏下拉关闭手势（忽略按钮起点、6px 纵向防误触、rAF 合并 transform、回弹过渡与 touchcancel）
     var dragStartY = 0;
+    var dragStartX = 0;
     var dragging = false;
+    var dragActive = false;
+    var requireSlop = false;
+    var lastDy = 0;
+    var pendingDy = 0;
+    var dragRafId = 0;
+    var settleTimer = null;
+
+    function cancelDragRaf() {
+      if (dragRafId) {
+        cancelAnimationFrame(dragRafId);
+        dragRafId = 0;
+      }
+    }
+
+    function onSettleEnd(ev) {
+      if (ev && ev.target !== sheet) return;
+      if (ev && ev.propertyName && ev.propertyName !== 'transform') return;
+      finishSettle();
+    }
+
+    function finishSettle() {
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      sheet.removeEventListener('transitionend', onSettleEnd);
+      sheet.classList.remove('is-settling');
+      sheet.style.transform = '';
+      sheet.style.willChange = '';
+    }
+
+    function clearSettle() {
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      sheet.removeEventListener('transitionend', onSettleEnd);
+      sheet.classList.remove('is-settling');
+    }
+
+    function flushDrag() {
+      dragRafId = 0;
+      if (!dragActive) return;
+      sheet.style.transform = 'translate3d(0, ' + Math.min(pendingDy, 280).toFixed(1) + 'px, 0)';
+    }
+
+    function springBack() {
+      cancelDragRaf();
+      if (lastDy <= 0) {
+        finishSettle();
+        return;
+      }
+      clearSettle();
+      sheet.addEventListener('transitionend', onSettleEnd);
+      sheet.classList.add('is-settling');
+      sheet.style.transform = 'translate3d(0, 0, 0)';
+      settleTimer = setTimeout(finishSettle, 260);
+    }
+
+    backdrop._ttCleanup = function () {
+      cancelDragRaf();
+      clearSettle();
+      dragging = false;
+      dragActive = false;
+    };
+
     function onTouchStart(ev) {
       if (!ev.touches || ev.touches.length !== 1) return;
+      if (ev.target && ev.target.closest && ev.target.closest('button')) return;
+      cancelDragRaf();
+      clearSettle();
       dragStartY = ev.touches[0].clientY;
+      dragStartX = ev.touches[0].clientX;
       dragging = true;
-      sheet.style.transition = 'none';
+      dragActive = false;
+      requireSlop = ev.currentTarget === header;
+      lastDy = 0;
+      pendingDy = 0;
     }
+
     function onTouchMove(ev) {
       if (!dragging || !ev.touches || ev.touches.length !== 1) return;
       var dy = ev.touches[0].clientY - dragStartY;
-      if (dy > 0) {
-        sheet.style.transform = 'translateY(' + Math.min(dy, 260) + 'px)';
+      var dx = ev.touches[0].clientX - dragStartX;
+      if (!dragActive) {
+        var slop = requireSlop ? 6 : 2;
+        if (dy < slop) return;
+        if (requireSlop && Math.abs(dx) > dy) {
+          dragging = false;
+          return;
+        }
+        dragActive = true;
+        sheet.style.animation = 'none';
+        sheet.classList.remove('is-settling');
+        sheet.style.willChange = 'transform';
+      }
+      var clampedDy = dy > 0 ? dy : 0;
+      lastDy = clampedDy;
+      pendingDy = clampedDy;
+      if (!dragRafId) {
+        if (typeof requestAnimationFrame === 'function') {
+          dragRafId = requestAnimationFrame(flushDrag);
+        } else {
+          flushDrag();
+        }
       }
     }
-    function onTouchEnd(ev) {
+
+    function finishDrag(ev, cancelled) {
+      cancelDragRaf();
       if (!dragging) return;
+      var wasActive = dragActive;
       dragging = false;
-      sheet.style.transition = '';
-      var dy = ev.changedTouches && ev.changedTouches[0]
+      dragActive = false;
+      if (!wasActive) return;
+      if (cancelled) {
+        springBack();
+        return;
+      }
+      var dy = ev && ev.changedTouches && ev.changedTouches[0]
         ? ev.changedTouches[0].clientY - dragStartY
-        : 0;
+        : lastDy;
       if (dy > 72) {
         closeTop();
       } else {
-        sheet.style.transform = '';
+        springBack();
       }
     }
+
+    function onTouchEnd(ev) {
+      finishDrag(ev, false);
+    }
+
+    function onTouchCancel(ev) {
+      finishDrag(ev, true);
+    }
+
     handleWrap.addEventListener('touchstart', onTouchStart, { passive: true });
     handleWrap.addEventListener('touchmove', onTouchMove, { passive: true });
     handleWrap.addEventListener('touchend', onTouchEnd, { passive: true });
+    handleWrap.addEventListener('touchcancel', onTouchCancel, { passive: true });
     header.addEventListener('touchstart', onTouchStart, { passive: true });
     header.addEventListener('touchmove', onTouchMove, { passive: true });
     header.addEventListener('touchend', onTouchEnd, { passive: true });
+    header.addEventListener('touchcancel', onTouchCancel, { passive: true });
 
-    document.body.appendChild(backdrop);
-    activeOverlay = backdrop;
+    var mounted = false;
+    function mount() {
+      if (mounted) return;
+      mounted = true;
+      closeTop();
+      document.body.appendChild(backdrop);
+      activeOverlay = backdrop;
+    }
 
-    return { backdrop: backdrop, sheet: sheet, body: body };
+    return { backdrop: backdrop, sheet: sheet, body: body, mount: mount };
   }
 
   // ==================== 1. 周次宫格选择器 ====================
@@ -165,34 +286,40 @@
     var grid = document.createElement('div');
     grid.className = 'picker-grid picker-grid-4';
 
+    var frag = document.createDocumentFragment();
     for (var w = 1; w <= totalWeeks; w++) {
-      (function (weekNum) {
-        var btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'picker-tile' +
-          (weekNum === selectedWeek ? ' is-selected' : '') +
-          (inRange && weekNum === currentWeek ? ' is-current' : '');
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'picker-tile' +
+        (w === selectedWeek ? ' is-selected' : '') +
+        (inRange && w === currentWeek ? ' is-current' : '');
+      btn.dataset.week = String(w);
 
-        var main = document.createElement('span');
-        main.className = 'picker-tile-main';
-        main.textContent = '第' + weekNum + '周';
-        btn.appendChild(main);
+      var main = document.createElement('span');
+      main.className = 'picker-tile-main';
+      main.textContent = '第' + w + '周';
+      btn.appendChild(main);
 
-        if (inRange && weekNum === currentWeek) {
-          var tag = document.createElement('span');
-          tag.className = 'picker-tile-tag';
-          tag.textContent = '本周';
-          btn.appendChild(tag);
-        }
+      if (inRange && w === currentWeek) {
+        var tag = document.createElement('span');
+        tag.className = 'picker-tile-tag';
+        tag.textContent = '本周';
+        btn.appendChild(tag);
+      }
 
-        btn.addEventListener('click', function () {
-          hapticSelect();
-          closeTop();
-          if (typeof opts.onSelect === 'function') opts.onSelect(weekNum);
-        });
-        grid.appendChild(btn);
-      })(w);
+      frag.appendChild(btn);
     }
+    grid.appendChild(frag);
+
+    grid.addEventListener('click', function (ev) {
+      var tile = ev.target && ev.target.closest ? ev.target.closest('.picker-tile') : null;
+      if (!tile || !grid.contains(tile)) return;
+      var weekNum = parseInt(tile.dataset.week, 10);
+      if (isNaN(weekNum)) return;
+      hapticSelect();
+      closeTop();
+      if (typeof opts.onSelect === 'function') opts.onSelect(weekNum);
+    });
 
     shell.body.appendChild(grid);
 
@@ -223,6 +350,7 @@
     footer.appendChild(cancelBtn);
 
     shell.sheet.appendChild(footer);
+    shell.mount();
   }
 
   // ==================== 2. 通用选项底部抽屉 ====================
@@ -245,35 +373,43 @@
     var grid = document.createElement('div');
     grid.className = 'picker-grid picker-grid-' + cols;
 
+    var frag = document.createDocumentFragment();
     for (var i = 0; i < options.length; i++) {
-      (function (item) {
-        var val = String(item.value);
-        var btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'picker-tile' +
-          (val === selectedValue ? ' is-selected' : '') +
-          (item.sub ? ' has-sub' : '');
+      var item = options[i];
+      var val = String(item.value);
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'picker-tile' +
+        (val === selectedValue ? ' is-selected' : '') +
+        (item.sub ? ' has-sub' : '');
+      btn.dataset.idx = String(i);
 
-        var main = document.createElement('span');
-        main.className = 'picker-tile-main';
-        main.textContent = item.label;
-        btn.appendChild(main);
+      var main = document.createElement('span');
+      main.className = 'picker-tile-main';
+      main.textContent = item.label;
+      btn.appendChild(main);
 
-        if (item.sub) {
-          var subSpan = document.createElement('span');
-          subSpan.className = 'picker-tile-sub';
-          subSpan.textContent = item.sub;
-          btn.appendChild(subSpan);
-        }
+      if (item.sub) {
+        var subSpan = document.createElement('span');
+        subSpan.className = 'picker-tile-sub';
+        subSpan.textContent = item.sub;
+        btn.appendChild(subSpan);
+      }
 
-        btn.addEventListener('click', function () {
-          hapticSelect();
-          closeTop();
-          if (typeof opts.onSelect === 'function') opts.onSelect(item.value, item);
-        });
-        grid.appendChild(btn);
-      })(options[i]);
+      frag.appendChild(btn);
     }
+    grid.appendChild(frag);
+
+    grid.addEventListener('click', function (ev) {
+      var tile = ev.target && ev.target.closest ? ev.target.closest('.picker-tile') : null;
+      if (!tile || !grid.contains(tile)) return;
+      var idx = parseInt(tile.dataset.idx, 10);
+      if (isNaN(idx) || idx < 0 || idx >= options.length) return;
+      var chosen = options[idx];
+      hapticSelect();
+      closeTop();
+      if (typeof opts.onSelect === 'function') opts.onSelect(chosen.value, chosen);
+    });
 
     shell.body.appendChild(grid);
 
@@ -286,6 +422,7 @@
     cancelBtn.addEventListener('click', closeTop);
     footer.appendChild(cancelBtn);
     shell.sheet.appendChild(footer);
+    shell.mount();
   }
 
   // ==================== 3. 温暖像素风自定义月历选择器 ====================
@@ -349,6 +486,30 @@
     var daysGrid = document.createElement('div');
     daysGrid.className = 'cal-days-grid';
 
+    // 预先创建 42 个固定日期格并复用，配合 1 个委托监听
+    var dayCells = [];
+    var calFrag = document.createDocumentFragment();
+    for (var ci = 0; ci < 42; ci++) {
+      var cellBtn = document.createElement('button');
+      cellBtn.type = 'button';
+      cellBtn.className = 'cal-day-btn';
+      dayCells.push(cellBtn);
+      calFrag.appendChild(cellBtn);
+    }
+    daysGrid.appendChild(calFrag);
+
+    daysGrid.addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('.cal-day-btn') : null;
+      if (!btn || !daysGrid.contains(btn)) return;
+      var parsed = parseYmd(btn.dataset.ymd);
+      if (!parsed) return;
+      hapticSelect();
+      selectedDate = parsed;
+      viewYear = parsed.getFullYear();
+      viewMonth = parsed.getMonth();
+      renderCalendar();
+    });
+
     var hintBar = document.createElement('div');
     hintBar.className = 'cal-hint-pill';
 
@@ -367,7 +528,6 @@
 
     function renderCalendar() {
       monthTitle.textContent = viewYear + ' 年 ' + (viewMonth + 1) + ' 月';
-      daysGrid.textContent = '';
 
       var firstOfMonth = new Date(viewYear, viewMonth, 1);
       var firstDow = firstOfMonth.getDay(); // 0=Sun..6=Sat
@@ -380,33 +540,21 @@
       var selSunTime = selMonday ? selMonTime + 6 * 86400000 : 0;
 
       for (var i = 0; i < 42; i++) {
-        (function (offset) {
-          var cellDate = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + offset);
-          var cellKey = formatYmd(cellDate);
-          var isCurMonth = cellDate.getMonth() === viewMonth;
-          var isSelected = cellKey === selKey;
-          var isToday = cellKey === todayKey;
-          var inSelectedWeek = selMonday && cellDate.getTime() >= selMonTime && cellDate.getTime() <= selSunTime;
+        var cellDate = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
+        var cellKey = formatYmd(cellDate);
+        var isCurMonth = cellDate.getMonth() === viewMonth;
+        var isSelected = cellKey === selKey;
+        var isToday = cellKey === todayKey;
+        var inSelectedWeek = Boolean(selMonday && cellDate.getTime() >= selMonTime && cellDate.getTime() <= selSunTime);
 
-          var btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'cal-day-btn' +
-            (isCurMonth ? '' : ' is-other-month') +
-            (inSelectedWeek ? ' is-in-week' : '') +
-            (isToday ? ' is-today' : '') +
-            (isSelected ? ' is-selected' : '');
-          btn.textContent = String(cellDate.getDate());
-
-          btn.addEventListener('click', function () {
-            hapticSelect();
-            selectedDate = cellDate;
-            viewYear = cellDate.getFullYear();
-            viewMonth = cellDate.getMonth();
-            renderCalendar();
-          });
-
-          daysGrid.appendChild(btn);
-        })(i);
+        var btn = dayCells[i];
+        var dayText = String(cellDate.getDate());
+        if (btn.textContent !== dayText) btn.textContent = dayText;
+        btn.dataset.ymd = cellKey;
+        btn.classList.toggle('is-other-month', !isCurMonth);
+        btn.classList.toggle('is-in-week', inSelectedWeek);
+        btn.classList.toggle('is-today', isToday);
+        btn.classList.toggle('is-selected', isSelected);
       }
 
       updateHint();
@@ -488,6 +636,7 @@
     shell.sheet.appendChild(footer);
 
     renderCalendar();
+    shell.mount();
   }
 
   // ==================== 4. 温暖像素风自定义时间选择器 ====================
@@ -520,28 +669,31 @@
     displayRow.appendChild(clockText);
     displayRow.appendChild(plusMinBtn);
 
-    // 常用校园时刻快捷胶囊
+    // 常用校园时刻快捷胶囊（委托监听）
     var presetRow = document.createElement('div');
     presetRow.className = 'time-preset-row';
     var presets = Array.isArray(opts.presets) && opts.presets.length > 0
       ? opts.presets
       : ['08:00', '09:40', '10:00', '14:00', '18:30', '19:00', '21:00'];
+    var presetFrag = document.createDocumentFragment();
     for (var p = 0; p < presets.length; p++) {
-      (function (ps) {
-        var b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'run-chip-btn';
-        b.textContent = ps;
-        b.addEventListener('click', function () {
-          hapticSelect();
-          var pp = ps.split(':');
-          curH = parseInt(pp[0], 10);
-          curM = parseInt(pp[1], 10);
-          syncUI();
-        });
-        presetRow.appendChild(b);
-      })(presets[p]);
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'run-chip-btn';
+      b.textContent = presets[p];
+      b.dataset.preset = presets[p];
+      presetFrag.appendChild(b);
     }
+    presetRow.appendChild(presetFrag);
+    presetRow.addEventListener('click', function (ev) {
+      var chip = ev.target && ev.target.closest ? ev.target.closest('.run-chip-btn') : null;
+      if (!chip || !presetRow.contains(chip) || !chip.dataset.preset) return;
+      hapticSelect();
+      var pp = chip.dataset.preset.split(':');
+      curH = parseInt(pp[0], 10);
+      curM = parseInt(pp[1], 10);
+      syncUI();
+    });
 
     var hourLabel = document.createElement('div');
     hourLabel.className = 'form-label-sm';
@@ -550,22 +702,27 @@
     var hourGrid = document.createElement('div');
     hourGrid.className = 'picker-grid picker-grid-6';
     var hourBtns = [];
+    var hourFrag = document.createDocumentFragment();
     var startHour = opts.fullDay ? 0 : 6;
     for (var h = startHour; h <= 23; h++) {
-      (function (hh) {
-        var btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'picker-tile picker-tile-compact';
-        btn.textContent = pad2(hh);
-        btn.addEventListener('click', function () {
-          hapticSelect();
-          curH = hh;
-          syncUI();
-        });
-        hourBtns.push({ val: hh, el: btn });
-        hourGrid.appendChild(btn);
-      })(h);
+      var hBtn = document.createElement('button');
+      hBtn.type = 'button';
+      hBtn.className = 'picker-tile picker-tile-compact';
+      hBtn.textContent = pad2(h);
+      hBtn.dataset.hour = String(h);
+      hourBtns.push({ val: h, el: hBtn });
+      hourFrag.appendChild(hBtn);
     }
+    hourGrid.appendChild(hourFrag);
+    hourGrid.addEventListener('click', function (ev) {
+      var tile = ev.target && ev.target.closest ? ev.target.closest('.picker-tile') : null;
+      if (!tile || !hourGrid.contains(tile)) return;
+      var hh = parseInt(tile.dataset.hour, 10);
+      if (isNaN(hh)) return;
+      hapticSelect();
+      curH = hh;
+      syncUI();
+    });
 
     var minLabel = document.createElement('div');
     minLabel.className = 'form-label-sm';
@@ -574,21 +731,26 @@
     var minGrid = document.createElement('div');
     minGrid.className = 'picker-grid picker-grid-6';
     var minBtns = [];
+    var minFrag = document.createDocumentFragment();
     for (var m = 0; m < 60; m += 5) {
-      (function (mm) {
-        var btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'picker-tile picker-tile-compact';
-        btn.textContent = pad2(mm);
-        btn.addEventListener('click', function () {
-          hapticSelect();
-          curM = mm;
-          syncUI();
-        });
-        minBtns.push({ val: mm, el: btn });
-        minGrid.appendChild(btn);
-      })(m);
+      var mBtn = document.createElement('button');
+      mBtn.type = 'button';
+      mBtn.className = 'picker-tile picker-tile-compact';
+      mBtn.textContent = pad2(m);
+      mBtn.dataset.min = String(m);
+      minBtns.push({ val: m, el: mBtn });
+      minFrag.appendChild(mBtn);
     }
+    minGrid.appendChild(minFrag);
+    minGrid.addEventListener('click', function (ev) {
+      var tile = ev.target && ev.target.closest ? ev.target.closest('.picker-tile') : null;
+      if (!tile || !minGrid.contains(tile)) return;
+      var mm = parseInt(tile.dataset.min, 10);
+      if (isNaN(mm)) return;
+      hapticSelect();
+      curM = mm;
+      syncUI();
+    });
 
     function syncUI() {
       clockText.textContent = pad2(curH) + ' : ' + pad2(curM);
@@ -651,6 +813,7 @@
     shell.sheet.appendChild(footer);
 
     syncUI();
+    shell.mount();
   }
 
   // ==================== 5. 年级学期选择器（大一上…大四下 / 大五 / 研究生） ====================
@@ -693,40 +856,50 @@
       var grid = document.createElement('div');
       grid.className = 'picker-grid picker-grid-4';
 
+      var itemByKey = Object.create(null);
+      var frag = document.createDocumentFragment();
       for (var i = 0; i < items.length; i++) {
-        (function (item) {
-          var existing = savedByKey[item.key];
-          var isCur = Boolean(existing && activeTerm && existing.id === activeTerm.id);
-          var isSel = item.key === selectedKey;
-          var isHalfHint = Boolean(highlightHalf && item.half === highlightHalf && !isSel);
+        var item = items[i];
+        itemByKey[item.key] = item;
+        var existing = savedByKey[item.key];
+        var isCur = Boolean(existing && activeTerm && existing.id === activeTerm.id);
+        var isSel = item.key === selectedKey;
+        var isHalfHint = Boolean(highlightHalf && item.half === highlightHalf && !isSel);
 
-          var btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'picker-tile' +
-            (isSel ? ' is-selected' : '') +
-            (isCur ? ' is-current' : '') +
-            (isHalfHint ? ' is-hint-half' : '');
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'picker-tile' +
+          (isSel ? ' is-selected' : '') +
+          (isCur ? ' is-current' : '') +
+          (isHalfHint ? ' is-hint-half' : '');
+        btn.dataset.termKey = item.key;
 
-          var main = document.createElement('span');
-          main.className = 'picker-tile-main';
-          main.textContent = item.label;
-          btn.appendChild(main);
+        var main = document.createElement('span');
+        main.className = 'picker-tile-main';
+        main.textContent = item.label;
+        btn.appendChild(main);
 
-          if (existing && o.showSavedTags !== false) {
-            var tag = document.createElement('span');
-            tag.className = 'picker-tile-tag';
-            tag.textContent = isCur ? '当前' : (existing.courseCount > 0 ? existing.courseCount + '门' : '已建');
-            btn.appendChild(tag);
-          }
+        if (existing && o.showSavedTags !== false) {
+          var tag = document.createElement('span');
+          tag.className = 'picker-tile-tag';
+          tag.textContent = isCur ? '当前' : (existing.courseCount > 0 ? existing.courseCount + '门' : '已建');
+          btn.appendChild(tag);
+        }
 
-          btn.addEventListener('click', function () {
-            hapticSelect();
-            closeTop();
-            if (typeof o.onSelect === 'function') o.onSelect(item);
-          });
-          grid.appendChild(btn);
-        })(items[i]);
+        frag.appendChild(btn);
       }
+      grid.appendChild(frag);
+
+      grid.addEventListener('click', function (ev) {
+        var tile = ev.target && ev.target.closest ? ev.target.closest('.picker-tile') : null;
+        if (!tile || !grid.contains(tile)) return;
+        var chosen = tile.dataset.termKey ? itemByKey[tile.dataset.termKey] : null;
+        if (!chosen) return;
+        hapticSelect();
+        closeTop();
+        if (typeof o.onSelect === 'function') o.onSelect(chosen);
+      });
+
       shell.body.appendChild(grid);
     }
 
@@ -746,6 +919,7 @@
     cancelBtn.addEventListener('click', closeTop);
     footer.appendChild(cancelBtn);
     shell.sheet.appendChild(footer);
+    shell.mount();
   }
 
   // ==================== 6. 已存档多学期无缝切换抽屉 ====================
@@ -765,66 +939,72 @@
     var list = document.createElement('div');
     list.className = 'term-switcher-list';
 
+    var frag = document.createDocumentFragment();
     for (var i = 0; i < terms.length; i++) {
-      (function (t) {
-        var isAct = t.id === activeTermId;
-        var semInfo = TT.store ? TT.store.getSemesterWeekMeta(now, t.semester) : { inRange: false, rawWeek: 1, weekNum: 1, totalWeeks: 20 };
-        var statusText = '';
-        var statusClass = 'is-ended';
-        if (semInfo.inRange) {
-          statusText = '进行中 · 第' + semInfo.weekNum + '周';
-          statusClass = 'is-live';
-        } else if (semInfo.rawWeek < 1) {
-          statusText = '待开课 · ' + t.semester.startDate;
-          statusClass = 'is-upcoming';
-        } else {
-          statusText = '已结课';
-          statusClass = 'is-ended';
-        }
+      var t = terms[i];
+      var isAct = t.id === activeTermId;
+      var semInfo = TT.store ? TT.store.getSemesterWeekMeta(now, t.semester) : { inRange: false, rawWeek: 1, weekNum: 1, totalWeeks: 20 };
+      var statusText = '';
+      var statusClass = 'is-ended';
+      if (semInfo.inRange) {
+        statusText = '进行中 · 第' + semInfo.weekNum + '周';
+        statusClass = 'is-live';
+      } else if (semInfo.rawWeek < 1) {
+        statusText = '待开课 · ' + t.semester.startDate;
+        statusClass = 'is-upcoming';
+      } else {
+        statusText = '已结课';
+        statusClass = 'is-ended';
+      }
 
-        var card = document.createElement('button');
-        card.type = 'button';
-        card.className = 'term-switch-card' + (isAct ? ' is-active' : '');
+      var card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'term-switch-card' + (isAct ? ' is-active' : '');
+      card.dataset.termId = t.id;
 
-        var left = document.createElement('div');
-        left.className = 'term-switch-left';
+      var left = document.createElement('div');
+      left.className = 'term-switch-left';
 
-        var titleRow = document.createElement('div');
-        titleRow.className = 'term-switch-title-row';
+      var titleRow = document.createElement('div');
+      titleRow.className = 'term-switch-title-row';
 
-        var nameEl = document.createElement('span');
-        nameEl.className = 'term-switch-name';
-        nameEl.textContent = t.label || '当前学期';
+      var nameEl = document.createElement('span');
+      nameEl.className = 'term-switch-name';
+      nameEl.textContent = t.label || '当前学期';
 
-        var statusPill = document.createElement('span');
-        statusPill.className = 'term-status-pill ' + statusClass;
-        statusPill.textContent = statusText;
+      var statusPill = document.createElement('span');
+      statusPill.className = 'term-status-pill ' + statusClass;
+      statusPill.textContent = statusText;
 
-        titleRow.appendChild(nameEl);
-        titleRow.appendChild(statusPill);
+      titleRow.appendChild(nameEl);
+      titleRow.appendChild(statusPill);
 
-        var metaEl = document.createElement('div');
-        metaEl.className = 'term-switch-meta';
-        metaEl.textContent = t.courseCount + ' 门课 · ' + t.slotCount + ' 时段 · 共 ' + t.semester.totalWeeks + ' 周';
+      var metaEl = document.createElement('div');
+      metaEl.className = 'term-switch-meta';
+      metaEl.textContent = t.courseCount + ' 门课 · ' + t.slotCount + ' 时段 · 共 ' + t.semester.totalWeeks + ' 周';
 
-        left.appendChild(titleRow);
-        left.appendChild(metaEl);
+      left.appendChild(titleRow);
+      left.appendChild(metaEl);
 
-        var right = document.createElement('span');
-        right.className = 'term-switch-badge';
-        right.textContent = isAct ? '当前查看 ✓' : '切换 ›';
+      var right = document.createElement('span');
+      right.className = 'term-switch-badge';
+      right.textContent = isAct ? '当前查看 ✓' : '切换 ›';
 
-        card.appendChild(left);
-        card.appendChild(right);
-
-        card.addEventListener('click', function () {
-          hapticSelect();
-          closeTop();
-          if (typeof o.onSelectTerm === 'function') o.onSelectTerm(t.id);
-        });
-        list.appendChild(card);
-      })(terms[i]);
+      card.appendChild(left);
+      card.appendChild(right);
+      frag.appendChild(card);
     }
+    list.appendChild(frag);
+
+    list.addEventListener('click', function (ev) {
+      var card = ev.target && ev.target.closest ? ev.target.closest('.term-switch-card') : null;
+      if (!card || !list.contains(card) || !card.dataset.termId) return;
+      var chosenId = card.dataset.termId;
+      hapticSelect();
+      closeTop();
+      if (typeof o.onSelectTerm === 'function') o.onSelectTerm(chosenId);
+    });
+
     shell.body.appendChild(list);
 
     var footer = document.createElement('div');
@@ -853,6 +1033,7 @@
     footer.appendChild(importBtn);
     footer.appendChild(settingsBtn);
     shell.sheet.appendChild(footer);
+    shell.mount();
   }
 
   TT.pickers = {

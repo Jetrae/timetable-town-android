@@ -4,7 +4,7 @@
 
 **课表小镇（Timetable Town）Android 版**是一款面向大学生日常使用的**完全离线、零外部 CDN、原生封装**像素风校园课表 App。基于 Capacitor 9 封装（包名 `com.timetabletown.app`，适配 Android 8.0+ / API 26+，已实测 Android 16），将多学期大学课表、自动作息同步、离线教务文档解析、像素小镇实时动画、图书馆正向专注、校园跑打卡与 15 枚 4 阶勋章融为一体。
 
-- **当前版本**：`v2.2.1`（`versionCode: 20201`）
+- **当前版本**：`v2.2.2`（`versionCode: 20202`）
 - **应用包名**：`com.timetabletown.app`
 - **适用平台**：Android 8.0+（API 26+），同时支持在本地浏览器直接打开 `src/index.html` 快速调试
 
@@ -34,8 +34,9 @@
   - **操场校园跑**：记录本学期校园跑次数与累计公里数。
   - **10 种像素实景装饰商店（v2.1.1+）**：小树、花坛、路灯、长椅、橘猫、气球、彩旗、秋千、风车、喷泉均采用与小镇实景一致的整数缩放像素画预览图（所见即所放），支持空地摆放、移动与退币回收。
   - **食堂转盘 & 四周期小结**：「今天吃什么」自定义转盘；昨日 / 本周 / 本月 / 本学期四周期汇总；1080×1440 日/昏/夜三主题竖版周报海报一键直存系统相册。
-- **Android 原生深度集成（Capacitor 9）**：
-  - 集成 9 个官方插件与自研无权限弹窗 `MediaStorePlugin.java`（相册直存 `Pictures/课表小镇/`）、系统原生分享、触感震动、状态栏明暗与 Edge-to-Edge 适配、日/夜间双套启动徽标与防系统反色主题、物理返回键弹窗栈拦截与双击退出、`Preferences` 双写容灾备份及跨学期课前 15 分钟本地通知。
+- **Android 原生深度集成与全链路流畅度优化（Capacitor 9 / v2.2.2+）**：
+  - 集成 9 个官方插件与自研无权限弹窗后台线程 `MediaStorePlugin.java`（相册直存 `Pictures/课表小镇/`）、系统原生分享、触感震动、状态栏明暗与 Edge-to-Edge 适配、日/夜间双套启动徽标与防系统反色主题、物理返回键弹窗栈拦截与双击退出、`Preferences` 防抖合批双写容灾备份及防风暴签名去重本地通知。
+  - 全链路性能优化：Keep-Alive 三视图按需脏刷新、零深拷贝只读缓存与批量落盘、周视图翻周网格复用与零强制同步回流、7Hz 小镇离屏节流 + 原生刷新率 HD 小人与雨滴、离屏食堂转盘缓存、离线文档导入防 OOM 限流与 `shrinkResources` 安装包瘦身。
 
 ---
 
@@ -63,11 +64,12 @@ timetable-town-android/
 │     ├─ io.js                # 离线 PDF/Word/Excel/CSV/口令解析与 .ics 导出
 │     └─ app.js               # 全局交互协调、LIFO 弹窗栈与二次确认守卫
 ├─ android/                   # Capacitor 9 Android 原生工程
-│  ├─ app/build.gradle        # 应用版本（versionCode / versionName）与签名配置
+│  ├─ app/build.gradle        # 应用版本（versionCode / versionName）、R8/shrinkResources 与签名配置
 │  ├─ app/proguard-rules.pro  # R8/ProGuard 插件反射保留规则
+│  ├─ app/src/main/res/raw/keep.xml # shrinkResources 必留通知/启动屏 Drawable 清单
 │  ├─ app/src/main/java/com/timetabletown/app/
 │  │  ├─ MainActivity.java    # Edge-to-Edge、日夜窗口底色与 MediaStorePlugin 注册
-│  │  └─ MediaStorePlugin.java# 无权限弹窗海报直存系统相册插件
+│  │  └─ MediaStorePlugin.java# 无权限弹窗后台线程海报直存系统相册插件
 │  ├─ keystore.properties     # [仅本地，已 gitignore] Release 签名配置
 │  └─ timetable-town-release.jks # [仅本地，已 gitignore] 正式签名密钥库（切勿丢失！）
 └─ dist/                      # [仅本地，已 gitignore] 归档签名 APK 输出目录

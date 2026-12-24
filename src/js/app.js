@@ -33,15 +33,57 @@
   var currentStatus = null;
   var cachedGrowthMap = null;
   var cachedWeather = null;
+  var cachedGrowthMetaVersion = -1;
+  var cachedGrowthMetaDateKey = '';
+  var cachedGrowthMetaTs = 0;
+  var cachedDayPhase = null;
+  var cachedTownCssW = 0;
+  var townCanvasRect = null;
+  var townCanvasDirty = false;
+  var townMeasureFn = null;
+  var townZoomRafId = null;
+  var townPointerRafId = null;
+  var townStaticDrawRafId = null;
   var levelUpFx = null;
   var isStudyActive = false;
   var placingMode = null;
 
+  // 三视图常驻容器与脏标记（Keep-Alive 3 Panes）
+  var paneWeek = null;
+  var paneToday = null;
+  var paneTown = null;
+  var dirtyViews = { week: true, today: true, town: true };
+  var townPaneMounted = false;
+  var townNeedsResizeMeasure = false;
+  var townPendingSnapWalker = false;
+  var viewSwitchRafId = null;
+  var mainViewDirtyWhileItemsModal = false;
+  var isAppForeground = !document.hidden;
+
   // 分享弹窗、导入弹窗、小结周期与勋章筛选状态
   var selectedPosterTheme = 'day';
   var editingNicknameInShare = false;
+  var sharePosterRafId = null;
+  var exportPosterCanvas = null;
+  var posterExportBusyCount = 0;
   var activeSummaryPeriod = 'yesterday';
   var activeBadgeFilter = 'all';
+  var lastBadgeLevels = null;
+  var cachedBadgesList = null;
+  var cachedBadgesVersion = -1;
+  var cachedBadgesDateKey = '';
+  var shopCardNodes = null;
+  var editorStarBtns = [];
+  var lastStudyBannerHidden = null;
+  var lastStudyBannerText = '';
+  var lastLibPaneActive = null;
+  var lastLibBreaking = null;
+  var lastLibModeLabel = '';
+  var lastLibCountdown = '';
+  var lastLibSubMetrics = '';
+  var lastLibToggleText = '';
+  var lastLibStatsVersion = -1;
+  var lastLibStatsDateKey = '';
   var importParsedCourses = [];
   var importParsedSemester = null;
   var importParsedPeriods = null;
@@ -124,12 +166,18 @@
     var idx = openModalStack.indexOf(modalEl);
     if (idx !== -1) openModalStack.splice(idx, 1);
     openModalStack.push(modalEl);
+    if (currentView === 'town') {
+      stopTownLoop();
+    }
   }
 
   function popOpenModal(modalEl) {
     if (!modalEl) return;
     var idx = openModalStack.indexOf(modalEl);
     if (idx !== -1) openModalStack.splice(idx, 1);
+    if (!getTopOpenModal() && currentView === 'town' && activeTownCanvas) {
+      startTownLoop();
+    }
   }
 
   function getTopOpenModal() {
@@ -143,7 +191,7 @@
       dom.itemEditorModal,
       dom.quickNoteModal,
       dom.itemsModal,
-      document.getElementById('course-modal'),
+      dom.courseModal,
       dom.importModal,
       dom.semesterModal,
       dom.periodsModal,
@@ -169,9 +217,9 @@
     if (modalEl === dom.itemEditorModal) { closeItemEditorModal(); return true; }
     if (modalEl === dom.quickNoteModal) { closeQuickNoteModal(); return true; }
     if (modalEl === dom.itemsModal) { closeItemsModal(); return true; }
-    if (modalEl === document.getElementById('course-modal')) {
+    if (modalEl === dom.courseModal) {
       if (TT.timetable && typeof TT.timetable.closeForm === 'function') TT.timetable.closeForm();
-      popOpenModal(modalEl);
+      popOpenModal(dom.courseModal);
       restoreFocusIfNoModal();
       return true;
     }
@@ -222,6 +270,9 @@
     if (dom.buildingModal && !dom.buildingModal.hidden) closeBuildingModal();
     if (dom.badgeModal && !dom.badgeModal.hidden) closeBadgeModal();
     openModalStack = [];
+    if (!getTopOpenModal() && currentView === 'town' && activeTownCanvas) {
+      startTownLoop();
+    }
   }
 
   function trapFocusInModal(modalEl, ev) {
@@ -229,7 +280,10 @@
     var all = modalEl.querySelectorAll(selector);
     var focusable = [];
     for (var i = 0; i < all.length; i++) {
-      if (all[i].offsetParent !== null) focusable.push(all[i]);
+      var el = all[i];
+      if (el.hidden) continue;
+      if (typeof el.closest === 'function' && el.closest('[hidden]')) continue;
+      if (el.offsetParent !== null) focusable.push(el);
     }
     if (focusable.length === 0) return;
 
@@ -254,7 +308,7 @@
       prefersReducedMotion = Boolean(ev.matches);
       if (prefersReducedMotion) {
         stopTownLoop();
-        if (currentView === 'town' && activeTownCanvas) drawTownFrame();
+        if (currentView === 'town' && activeTownCanvas) drawTownFrame(undefined, true);
       } else if (currentView === 'town' && activeTownCanvas) {
         startTownLoop();
       }
@@ -299,22 +353,94 @@
     return new Date();
   }
 
+  function getStoreVersion() {
+    return TT.store && typeof TT.store.getStateVersion === 'function' ? TT.store.getStateVersion() : 0;
+  }
+
   function getDisplayedState() {
-    return TT.store.getStateSnapshot();
+    return TT.store && typeof TT.store.getStateRef === 'function'
+      ? TT.store.getStateRef()
+      : TT.store.getStateSnapshot();
+  }
+
+  function getTownLayout(courses) {
+    if (!TT.town) return [];
+    return typeof TT.town.getCachedLayout === 'function'
+      ? TT.town.getCachedLayout(courses)
+      : TT.town.computeLayout(courses);
+  }
+
+  function ensureWalkerCtrl() {
+    if (!walkerCtrl && TT.walker && typeof TT.walker.createController === 'function') {
+      walkerCtrl = TT.walker.createController();
+    }
+    return walkerCtrl;
+  }
+
+  function markAllViewsDirty() {
+    dirtyViews.week = true;
+    dirtyViews.today = true;
+    dirtyViews.town = true;
   }
 
   function updateCoinDisplays() {
     var coins = TT.store.getCoins();
     var maxCoins = TT.store.getMaxCoins ? TT.store.getMaxCoins() : 99999;
     var text = coins >= maxCoins ? '💰 ' + coins + ' (上限)' : '💰 ' + coins + ' 金币';
-    if (activeCoinPill) activeCoinPill.textContent = text;
-    if (dom.libraryCoinsPill) dom.libraryCoinsPill.textContent = text;
-    if (dom.shopCoinsPill) dom.shopCoinsPill.textContent = text;
+    if (activeCoinPill && activeCoinPill.textContent !== text) activeCoinPill.textContent = text;
+    if (dom.libraryCoinsPill && dom.libraryCoinsPill.textContent !== text) dom.libraryCoinsPill.textContent = text;
+    if (dom.shopCoinsPill && dom.shopCoinsPill.textContent !== text) dom.shopCoinsPill.textContent = text;
   }
 
-  function updateBadgeMenuLabel() {
+  function getComputedBadges(now) {
+    if (!TT.growth) return [];
+    var d = now || getEffectiveNow();
+    var ver = getStoreVersion();
+    var dKey = TT.growth.formatDateKey(d);
+    if (cachedBadgesList && cachedBadgesVersion === ver && cachedBadgesDateKey === dKey) {
+      return cachedBadgesList;
+    }
+    cachedBadgesList = TT.growth.getBadges(getDisplayedState(), d);
+    cachedBadgesVersion = ver;
+    cachedBadgesDateKey = dKey;
+    return cachedBadgesList;
+  }
+
+  function buildBadgeLevelMap(badges) {
+    var map = Object.create(null);
+    var list = badges || [];
+    for (var i = 0; i < list.length; i++) {
+      map[list[i].id] = list[i].level || 0;
+    }
+    return map;
+  }
+
+  function ensureBadgeBaseline() {
+    if (!TT.growth || lastBadgeLevels !== null) return;
+    lastBadgeLevels = buildBadgeLevelMap(getComputedBadges());
+  }
+
+  function diffBadgeLevels(prevMap, afterBadges) {
+    var newlyUnlocked = [];
+    var upgraded = [];
+    var list = afterBadges || [];
+    for (var i = 0; i < list.length; i++) {
+      var b = list[i];
+      var prevLv = prevMap[b.id] || 0;
+      if (b.level > prevLv) {
+        if (prevLv === 0) newlyUnlocked.push(b);
+        else upgraded.push(b);
+      }
+    }
+    return { newlyUnlocked: newlyUnlocked, upgraded: upgraded };
+  }
+
+  function updateBadgeMenuLabel(precomputedBadges) {
     if (!dom.menuBadges || !TT.growth) return;
-    var badges = TT.growth.getBadges(TT.store.getStateSnapshot(), getEffectiveNow());
+    var badges = precomputedBadges || getComputedBadges();
+    if (lastBadgeLevels === null) {
+      lastBadgeLevels = buildBadgeLevelMap(badges);
+    }
     var unlockedCount = 0;
     for (var i = 0; i < badges.length; i++) {
       if (badges[i].unlocked) unlockedCount += 1;
@@ -329,7 +455,7 @@
   }
 
   function syncNativeRemindersQuietly() {
-    var snap = TT.store.getStateSnapshot();
+    var snap = getDisplayedState();
     if (TT.native && TT.native.isNative()) {
       if (TT.native.isRemindersEnabled()) {
         TT.native.syncClassReminders(snap, false);
@@ -344,7 +470,23 @@
     if (!TT.native || !TT.native.isNative() || typeof TT.native.syncItemReminders !== 'function') {
       return Promise.resolve({ ok: false, reason: 'not_native' });
     }
-    return TT.native.syncItemReminders(TT.store.getStateSnapshot(), Boolean(forcePrompt));
+    return TT.native.syncItemReminders(getDisplayedState(), Boolean(forcePrompt));
+  }
+
+  function maybeSyncHomeworkRemindersOnTick(now, dateChanged) {
+    if (!TT.native || !TT.native.isNative()) return;
+    if (dateChanged) {
+      syncNativeRemindersQuietly();
+      return;
+    }
+    if (typeof TT.native.syncItemReminders !== 'function') return;
+    if (TT.store && typeof TT.store.getNextHomeworkAlertMs === 'function') {
+      var nextMs = TT.store.getNextHomeworkAlertMs();
+      var nowMs = (now || getEffectiveNow()).getTime();
+      if (isFinite(nextMs) && nowMs >= nextMs) {
+        syncNativeItemReminders(false);
+      }
+    }
   }
 
   function updateHeaderItemsBadge() {
@@ -391,16 +533,16 @@
     }
   }
 
-  function snapshotBadges() {
-    if (!TT.growth) return [];
-    return TT.growth.getBadges(TT.store.getStateSnapshot(), getEffectiveNow());
-  }
-
-  function checkAndCelebrateBadges(beforeBadges, delayMs) {
-    if (!TT.growth || !beforeBadges) return;
-    updateBadgeMenuLabel();
-    var afterBadges = TT.growth.getBadges(TT.store.getStateSnapshot(), getEffectiveNow());
-    var diff = TT.growth.diffBadgeUpgrades(beforeBadges, afterBadges);
+  function checkAndCelebrateBadges(delayMs) {
+    if (!TT.growth) return;
+    var afterBadges = getComputedBadges();
+    updateBadgeMenuLabel(afterBadges);
+    if (lastBadgeLevels === null) {
+      lastBadgeLevels = buildBadgeLevelMap(afterBadges);
+      return;
+    }
+    var diff = diffBadgeLevels(lastBadgeLevels, afterBadges);
+    lastBadgeLevels = buildBadgeLevelMap(afterBadges);
     celebrateBadgeDiff(diff, delayMs);
   }
 
@@ -432,19 +574,83 @@
   }
 
   // ==================== 分享海报、课表口令与日历导出弹窗 ====================
-  function renderSharePoster() {
-    if (!TT.share) return;
-    var state = TT.store.getStateSnapshot();
+  function getFreshTownStatsForPoster(now) {
+    var ver = getStoreVersion();
+    var dKey = TT.growth ? TT.growth.formatDateKey(now) : '';
+    var fresh = Boolean(
+      cachedGrowthMap &&
+      cachedWeather &&
+      cachedGrowthMetaVersion === ver &&
+      cachedGrowthMetaDateKey === dKey &&
+      Math.abs(now.getTime() - cachedGrowthMetaTs) < 60000
+    );
+    return {
+      growthMap: fresh ? cachedGrowthMap : undefined,
+      weather: fresh ? cachedWeather : undefined
+    };
+  }
+
+  function renderSharePosterNow() {
+    if (!TT.share || !dom.posterCanvas) return;
+    if (dom.shareModal && dom.shareModal.hidden) return;
+    var state = getDisplayedState();
     var now = getEffectiveNow();
     var nick = state.nickname || '';
 
     dom.shareCurrentNick.textContent = '小镇主人：' + (nick || '未命名');
+    var cachedStats = getFreshTownStatsForPoster(now);
 
     TT.share.renderPoster(dom.posterCanvas, state, {
       theme: selectedPosterTheme,
       nickname: nick,
-      now: now
+      now: now,
+      previewScale: 0.5,
+      growthMap: cachedStats.growthMap,
+      weather: cachedStats.weather
     });
+  }
+
+  function renderSharePoster() {
+    if (!TT.share) return;
+    var nick = TT.store.getNickname() || '';
+    if (dom.shareCurrentNick) {
+      dom.shareCurrentNick.textContent = '小镇主人：' + (nick || '未命名');
+    }
+    if (sharePosterRafId !== null) {
+      window.cancelAnimationFrame(sharePosterRafId);
+    }
+    sharePosterRafId = window.requestAnimationFrame(function () {
+      sharePosterRafId = null;
+      renderSharePosterNow();
+    });
+  }
+
+  function renderFullExportPosterCanvas() {
+    if (!TT.share) return null;
+    var state = getDisplayedState();
+    var now = getEffectiveNow();
+    var nick = state.nickname || '';
+    var cachedStats = getFreshTownStatsForPoster(now);
+    if (!exportPosterCanvas) {
+      exportPosterCanvas = document.createElement('canvas');
+    }
+    TT.share.renderPoster(exportPosterCanvas, state, {
+      theme: selectedPosterTheme,
+      nickname: nick,
+      now: now,
+      previewScale: 1,
+      growthMap: cachedStats.growthMap,
+      weather: cachedStats.weather
+    });
+    return exportPosterCanvas;
+  }
+
+  function releaseExportPosterCanvas() {
+    if (posterExportBusyCount > 0) return;
+    if (exportPosterCanvas) {
+      exportPosterCanvas.width = 0;
+      exportPosterCanvas.height = 0;
+    }
   }
 
   function showShareStep(showNicknameStep) {
@@ -471,6 +677,15 @@
   }
 
   function closeShareModal() {
+    if (sharePosterRafId !== null) {
+      window.cancelAnimationFrame(sharePosterRafId);
+      sharePosterRafId = null;
+    }
+    if (dom.posterCanvas) {
+      dom.posterCanvas.width = 0;
+      dom.posterCanvas.height = 0;
+    }
+    releaseExportPosterCanvas();
     if (dom.shareModal) dom.shareModal.hidden = true;
     popOpenModal(dom.shareModal);
     editingNicknameInShare = false;
@@ -962,7 +1177,7 @@
 
   function handleCopyPasscode() {
     if (!TT.io) return;
-    var state = TT.store.getStateSnapshot();
+    var state = getDisplayedState();
     if (!state.courses || state.courses.length === 0) {
       showToast('当前课表为空，先加课再生成分享口令吧');
       return;
@@ -983,7 +1198,7 @@
 
   function handleSharePasscode() {
     if (!TT.io) return;
-    var state = TT.store.getStateSnapshot();
+    var state = getDisplayedState();
     if (!state.courses || state.courses.length === 0) {
       showToast('当前课表为空，先加课再分享课表吧');
       return;
@@ -1011,9 +1226,7 @@
     var switched = TT.store.switchTerm(termId);
     if (!switched) return;
     viewingWeek = null;
-    updateBadgeMenuLabel();
     updateHeaderItemsBadge();
-    syncNativeRemindersQuietly();
     renderApp({ snapWalker: true });
     if (dom.itemsModal && !dom.itemsModal.hidden) renderItemsModal();
     showToast(customToast || ('🎓 已切换至「' + switched.label + '」课表'), true);
@@ -1027,9 +1240,7 @@
     viewingWeek = edge === 'next' ? 1 : totalW;
     var dir = animMeta && animMeta.dir ? animMeta.dir : (edge === 'next' ? 1 : -1);
     var fromOffsetPx = animMeta && typeof animMeta.fromOffsetPx === 'number' ? animMeta.fromOffsetPx : 0;
-    updateBadgeMenuLabel();
     updateHeaderItemsBadge();
-    syncNativeRemindersQuietly();
     renderApp({ weekTransition: { dir: dir, fromOffsetPx: fromOffsetPx } });
     showToast('✨ 已无缝衔接至「' + switched.label + '」第 ' + viewingWeek + ' 周');
   }
@@ -1143,6 +1354,8 @@
             onConfirm: function () {
               var res = TT.store.deleteTerm(t.id);
               if (res && res.ok) {
+                lastBadgeLevels = null;
+                cachedBadgesList = null;
                 var cur = TT.store.getActiveTerm();
                 if (dom.semesterGradeInput) dom.semesterGradeInput.value = (cur && cur.termKey) || '';
                 dom.semesterStartInput.value = (cur && cur.semester.startDate) || TT.store.getSemester().startDate;
@@ -1345,7 +1558,17 @@
       return;
     }
 
-    updateBadgeMenuLabel();
+    if (lastBadgeLevels !== null) {
+      var newlyList = res.newlyUnlockedBadges || [];
+      for (var nb = 0; nb < newlyList.length; nb++) {
+        lastBadgeLevels[newlyList[nb].id] = newlyList[nb].level || 1;
+      }
+      var upList = res.upgradedBadges || [];
+      for (var ub = 0; ub < upList.length; ub++) {
+        lastBadgeLevels[upList[ub].id] = upList[ub].level || 1;
+      }
+    }
+    cachedBadgesList = null;
 
     if (secondaryToastTimer) {
       window.clearTimeout(secondaryToastTimer);
@@ -1375,6 +1598,8 @@
     );
 
     if (currentView === 'town') {
+      dirtyViews.week = true;
+      dirtyViews.today = true;
       refreshTimeStatus({ snap: false });
     } else {
       renderApp({ snapWalker: false });
@@ -1382,75 +1607,160 @@
   }
 
   // ==================== 图书馆正数计时自习（专注中才可休息） ====================
+  function hasActiveStudy() {
+    return Boolean(TT.store && typeof TT.store.getActiveStudy === 'function' && TT.store.getActiveStudy());
+  }
+
+  function shouldRunStudyTimer() {
+    if (!isAppForeground || document.hidden || !TT.campus) return false;
+    var libOpen = Boolean(dom.libraryModal && !dom.libraryModal.hidden);
+    if (currentView !== 'town' && !libOpen) return false;
+    return hasActiveStudy();
+  }
+
+  function stopStudyTimer() {
+    if (studyIntervalId) {
+      window.clearInterval(studyIntervalId);
+      studyIntervalId = null;
+    }
+  }
+
+  function syncStudyTimer() {
+    if (shouldRunStudyTimer()) {
+      if (!studyIntervalId) {
+        studyIntervalId = window.setInterval(function () {
+          if (!shouldRunStudyTimer()) {
+            stopStudyTimer();
+            return;
+          }
+          refreshStudyUI();
+        }, 1000);
+      }
+    } else {
+      stopStudyTimer();
+    }
+  }
+
   function refreshStudyUI() {
     if (isVisiting() || !TT.campus) return;
+    var activeNow = hasActiveStudy();
+    var libOpen = Boolean(dom.libraryModal && !dom.libraryModal.hidden);
+    if (!activeNow && !isStudyActive && lastStudyBannerHidden === true && !libOpen) {
+      syncStudyTimer();
+      return;
+    }
+
     var now = getEffectiveNow();
     var res = TT.campus.tickStudy(now);
     var prevStudying = isStudyActive;
     isStudyActive = Boolean(res.active && res.mode === 'focus');
 
     if (activeStudyBanner && activeStudyBannerText) {
+      var nextHidden = !res.active;
       if (res.active) {
-        if (res.mode === 'focus') {
-          activeStudyBannerText.textContent = '📚 图书馆专注中 · 已专注 ' + res.focusText;
-        } else {
-          activeStudyBannerText.textContent = '☕ 专注休息中 · 已休息 ' + res.breakText + '（已专注 ' + res.focusText + '）';
+        var nextBannerText = res.mode === 'focus'
+          ? '📚 图书馆专注中 · 已专注 ' + res.focusText
+          : '☕ 专注休息中 · 已休息 ' + res.breakText + '（已专注 ' + res.focusText + '）';
+        if (nextBannerText !== lastStudyBannerText) {
+          lastStudyBannerText = nextBannerText;
+          activeStudyBannerText.textContent = nextBannerText;
         }
-        activeStudyBanner.hidden = false;
-      } else {
-        activeStudyBanner.hidden = true;
+      }
+      if (nextHidden !== lastStudyBannerHidden) {
+        lastStudyBannerHidden = nextHidden;
+        activeStudyBanner.hidden = nextHidden;
       }
     }
 
-    if (dom.libraryModal && !dom.libraryModal.hidden) {
-      renderLibraryModalBody(res);
+    if (libOpen) {
+      renderLibraryModalBody(res, false);
     }
 
+    syncStudyTimer();
+
     if (prevStudying !== isStudyActive) {
-      refreshTimeStatus({ snap: false });
+      if (currentView === 'town' && activeTownCanvas) {
+        refreshTimeStatus({ snap: false });
+      } else {
+        dirtyViews.town = true;
+      }
     }
   }
 
-  function renderLibraryModalBody(studyRes) {
-    var state = TT.store.getStateSnapshot();
-    var stats = TT.campus.getStudyStats(state, getEffectiveNow());
-    updateCoinDisplays();
-    dom.libraryStatsText.textContent =
-      '今日已专注 ' + stats.todayMinutes + ' 分钟 · 累计完成 ' + stats.sessionCount + ' 次自习（共 ' + stats.totalMinutes + ' 分钟）';
-
-    var info = studyRes || TT.campus.tickStudy(getEffectiveNow());
-    if (info.active) {
-      dom.libraryIdlePane.hidden = true;
-      dom.libraryActivePane.hidden = false;
-      var isBreak = info.mode === 'break';
-      dom.libraryActivePane.classList.toggle('is-breaking', isBreak);
-      if (isBreak) {
-        dom.studyModeLabel.textContent = '☕ 休息中（正计时 · 专注计时已暂停）';
-        dom.studyCountdown.textContent = info.breakText;
-        dom.studySubMetrics.textContent = info.atCoinCap
-          ? '已累计专注 ' + info.focusText + ' · 金币已达上限 (99999)'
-          : '已累计专注 ' + info.focusText + ' · 预计可得 ' + info.estimatedCoins + ' 金币';
-        dom.btnToggleBreak.textContent = '📚 继续专注';
-      } else {
-        dom.studyModeLabel.textContent = '📚 专注进行中（正计时）';
-        dom.studyCountdown.textContent = info.focusText;
-        dom.studySubMetrics.textContent = info.atCoinCap
-          ? '已休息 ' + info.breakText + ' · 金币已达上限 (99999)'
-          : '已休息 ' + info.breakText + ' · 预计可得 ' + info.estimatedCoins + ' 金币';
-        dom.btnToggleBreak.textContent = '☕ 休息一下';
+  function renderLibraryModalBody(studyRes, refreshStats) {
+    var now = getEffectiveNow();
+    var ver = getStoreVersion();
+    var dKey = TT.growth ? TT.growth.formatDateKey(now) : '';
+    var shouldUpdateStats = Boolean(
+      refreshStats ||
+      lastLibStatsVersion !== ver ||
+      lastLibStatsDateKey !== dKey
+    );
+    if (shouldUpdateStats) {
+      var state = getDisplayedState();
+      var stats = TT.campus.getStudyStats(state, now);
+      updateCoinDisplays();
+      var statsStr =
+        '今日已专注 ' + stats.todayMinutes + ' 分钟 · 累计完成 ' + stats.sessionCount + ' 次自习（共 ' + stats.totalMinutes + ' 分钟）';
+      if (dom.libraryStatsText.textContent !== statsStr) {
+        dom.libraryStatsText.textContent = statsStr;
       }
-    } else {
-      dom.libraryIdlePane.hidden = false;
-      dom.libraryActivePane.hidden = true;
+      lastLibStatsVersion = ver;
+      lastLibStatsDateKey = dKey;
+    }
+
+    var info = studyRes || TT.campus.tickStudy(now);
+    var isAct = Boolean(info.active);
+    if (isAct !== lastLibPaneActive) {
+      lastLibPaneActive = isAct;
+      dom.libraryIdlePane.hidden = isAct;
+      dom.libraryActivePane.hidden = !isAct;
+    }
+    if (isAct) {
+      var isBreak = info.mode === 'break';
+      if (isBreak !== lastLibBreaking) {
+        lastLibBreaking = isBreak;
+        dom.libraryActivePane.classList.toggle('is-breaking', isBreak);
+      }
+      var modeLabel = isBreak ? '☕ 休息中（正计时 · 专注计时已暂停）' : '📚 专注进行中（正计时）';
+      var countdownText = isBreak ? info.breakText : info.focusText;
+      var subMetrics = isBreak
+        ? (info.atCoinCap
+          ? '已累计专注 ' + info.focusText + ' · 金币已达上限 (99999)'
+          : '已累计专注 ' + info.focusText + ' · 预计可得 ' + info.estimatedCoins + ' 金币')
+        : (info.atCoinCap
+          ? '已休息 ' + info.breakText + ' · 金币已达上限 (99999)'
+          : '已休息 ' + info.breakText + ' · 预计可得 ' + info.estimatedCoins + ' 金币');
+      var toggleText = isBreak ? '📚 继续专注' : '☕ 休息一下';
+
+      if (modeLabel !== lastLibModeLabel) {
+        lastLibModeLabel = modeLabel;
+        dom.studyModeLabel.textContent = modeLabel;
+      }
+      if (countdownText !== lastLibCountdown) {
+        lastLibCountdown = countdownText;
+        dom.studyCountdown.textContent = countdownText;
+      }
+      if (subMetrics !== lastLibSubMetrics) {
+        lastLibSubMetrics = subMetrics;
+        dom.studySubMetrics.textContent = subMetrics;
+      }
+      if (toggleText !== lastLibToggleText) {
+        lastLibToggleText = toggleText;
+        dom.btnToggleBreak.textContent = toggleText;
+      }
+    } else if (lastLibBreaking !== false) {
+      lastLibBreaking = false;
       dom.libraryActivePane.classList.remove('is-breaking');
     }
   }
 
   function openLibraryModal() {
     rememberModalTrigger();
-    renderLibraryModalBody();
+    renderLibraryModalBody(null, true);
     dom.libraryModal.hidden = false;
     pushOpenModal(dom.libraryModal);
+    syncStudyTimer();
     if (!dom.libraryIdlePane.hidden) {
       dom.btnStartFocus.focus();
     } else {
@@ -1461,13 +1771,14 @@
   function closeLibraryModal() {
     if (dom.libraryModal) dom.libraryModal.hidden = true;
     popOpenModal(dom.libraryModal);
+    syncStudyTimer();
     restoreFocusIfNoModal();
   }
 
   // ==================== 操场校园跑记录 ====================
   function renderPlaygroundModalBody() {
     if (!TT.campus) return;
-    var state = TT.store.getStateSnapshot();
+    var state = getDisplayedState();
     var stats = TT.campus.getSemesterRunStats(state);
     dom.runSemesterRange.textContent = '本学期统计周期：' + stats.rangeLabel;
     dom.runSemesterCount.textContent = String(stats.count);
@@ -1540,6 +1851,28 @@
   // ==================== 装饰商店、放置、移动与回收 ====================
   function renderDecoIconInto(container, type, fallbackEmoji) {
     if (!container) return;
+    if (TT.town && typeof TT.town.getDecorationPreviewDataUrl === 'function') {
+      var dataUrl = TT.town.getDecorationPreviewDataUrl(type);
+      if (dataUrl) {
+        var existingImg = container.firstChild;
+        if (existingImg && existingImg.tagName === 'IMG' && existingImg.className === 'deco-preview-canvas') {
+          if (existingImg.getAttribute('data-deco-type') !== type) {
+            existingImg.src = dataUrl;
+            existingImg.setAttribute('data-deco-type', type);
+          }
+          return;
+        }
+        container.textContent = '';
+        var img = document.createElement('img');
+        img.className = 'deco-preview-canvas';
+        img.alt = '';
+        img.setAttribute('aria-hidden', 'true');
+        img.setAttribute('data-deco-type', type);
+        img.src = dataUrl;
+        container.appendChild(img);
+        return;
+      }
+    }
     container.textContent = '';
     if (TT.town && typeof TT.town.drawDecorationPreview === 'function') {
       var cvs = document.createElement('canvas');
@@ -1572,9 +1905,9 @@
   function cancelPlacingMode() {
     placingMode = null;
     updatePlacingBanner();
-    if (activeTownCanvas) {
+    if (currentView === 'town' && activeTownCanvas) {
       activeTownCanvas.style.cursor = 'default';
-      drawTownFrame();
+      scheduleTownRedraw(true);
     }
   }
 
@@ -1584,7 +1917,7 @@
       setView('town');
     } else {
       updatePlacingBanner();
-      drawTownFrame();
+      scheduleTownRedraw(true);
     }
   }
 
@@ -1592,58 +1925,77 @@
     var coins = TT.store.getCoins();
     var catalog = TT.campus.getCatalog();
     updateCoinDisplays();
-    dom.shopGrid.textContent = '';
 
-    for (var i = 0; i < catalog.length; i++) {
-      (function (item) {
-        var canAfford = coins >= item.price;
-        var card = document.createElement('div');
-        card.className = 'shop-card' + (canAfford ? '' : ' is-unaffordable');
+    if (!shopCardNodes || shopCardNodes.length !== catalog.length) {
+      shopCardNodes = [];
+      dom.shopGrid.textContent = '';
 
-        var top = document.createElement('div');
-        top.className = 'shop-card-top';
+      for (var i = 0; i < catalog.length; i++) {
+        (function (item) {
+          var card = document.createElement('div');
+          card.className = 'shop-card';
 
-        var icon = document.createElement('span');
-        icon.className = 'shop-card-icon';
-        icon.setAttribute('aria-hidden', 'true');
-        renderDecoIconInto(icon, item.type, item.icon);
+          var top = document.createElement('div');
+          top.className = 'shop-card-top';
 
-        var meta = document.createElement('div');
-        meta.className = 'shop-card-meta';
+          var icon = document.createElement('span');
+          icon.className = 'shop-card-icon';
+          icon.setAttribute('aria-hidden', 'true');
+          renderDecoIconInto(icon, item.type, item.icon);
 
-        var nameEl = document.createElement('div');
-        nameEl.className = 'shop-card-name';
-        nameEl.textContent = item.name;
+          var meta = document.createElement('div');
+          meta.className = 'shop-card-meta';
 
-        var priceEl = document.createElement('div');
-        priceEl.className = 'shop-card-price';
-        priceEl.textContent = '💰 ' + item.price + ' 金币';
+          var nameEl = document.createElement('div');
+          nameEl.className = 'shop-card-name';
+          nameEl.textContent = item.name;
 
-        meta.appendChild(nameEl);
-        meta.appendChild(priceEl);
-        top.appendChild(icon);
-        top.appendChild(meta);
+          var priceEl = document.createElement('div');
+          priceEl.className = 'shop-card-price';
+          priceEl.textContent = '💰 ' + item.price + ' 金币';
 
-        var desc = document.createElement('p');
-        desc.className = 'shop-card-desc';
-        desc.textContent = item.desc;
+          meta.appendChild(nameEl);
+          meta.appendChild(priceEl);
+          top.appendChild(icon);
+          top.appendChild(meta);
 
-        var buyBtn = document.createElement('button');
-        buyBtn.type = 'button';
-        buyBtn.className = canAfford ? 'btn btn-primary btn-shop-buy' : 'btn btn-secondary btn-shop-buy';
-        buyBtn.textContent = canAfford ? '购买并放置' : '金币不足';
-        buyBtn.disabled = !canAfford;
-        buyBtn.addEventListener('click', function () {
-          closeShopModal();
-          startPlacingMode({ kind: 'buy', type: item.type, preview: null });
-          showToast('点击小镇空地放置「' + item.name + '」');
-        });
+          var desc = document.createElement('p');
+          desc.className = 'shop-card-desc';
+          desc.textContent = item.desc;
 
-        card.appendChild(top);
-        card.appendChild(desc);
-        card.appendChild(buyBtn);
-        dom.shopGrid.appendChild(card);
-      })(catalog[i]);
+          var buyBtn = document.createElement('button');
+          buyBtn.type = 'button';
+          buyBtn.addEventListener('click', function () {
+            closeShopModal();
+            startPlacingMode({ kind: 'buy', type: item.type, preview: null });
+            showToast('点击小镇空地放置「' + item.name + '」');
+          });
+
+          card.appendChild(top);
+          card.appendChild(desc);
+          card.appendChild(buyBtn);
+          dom.shopGrid.appendChild(card);
+
+          shopCardNodes.push({
+            item: item,
+            card: card,
+            buyBtn: buyBtn,
+            canAfford: null
+          });
+        })(catalog[i]);
+      }
+    }
+
+    for (var j = 0; j < shopCardNodes.length; j++) {
+      var entry = shopCardNodes[j];
+      var canAfford = coins >= entry.item.price;
+      if (entry.canAfford !== canAfford) {
+        entry.canAfford = canAfford;
+        entry.card.classList.toggle('is-unaffordable', !canAfford);
+        entry.buyBtn.className = canAfford ? 'btn btn-primary btn-shop-buy' : 'btn btn-secondary btn-shop-buy';
+        entry.buyBtn.textContent = canAfford ? '购买并放置' : '金币不足';
+        entry.buyBtn.disabled = !canAfford;
+      }
     }
   }
 
@@ -1761,14 +2113,14 @@
 
     // 减弱动态效果模式下直接随机停到结果，不做旋转动画
     if (prefersReducedMotion) {
-      var prevBadgesQuick = snapshotBadges();
+      ensureBadgeBaseline();
       wheelAngle = Math.random() * Math.PI * 2;
       TT.campus.drawCanteenWheel(dom.canteenWheelCanvas, options, wheelAngle);
       var quickIdx = TT.campus.pickWheelIndex(options, wheelAngle);
       var quickWinner = options[quickIdx] || options[0];
       if (TT.store && typeof TT.store.recordCanteenSpin === 'function') TT.store.recordCanteenSpin();
       dom.canteenResult.textContent = '🍽️ 今天就吃：' + quickWinner + '！';
-      checkAndCelebrateBadges(prevBadgesQuick, 600);
+      checkAndCelebrateBadges(600);
       return;
     }
 
@@ -1796,13 +2148,13 @@
         wheelRafId = null;
         wheelSpinning = false;
         dom.btnSpinWheel.disabled = false;
-        var prevBadges = snapshotBadges();
+        ensureBadgeBaseline();
         if (TT.store && typeof TT.store.recordCanteenSpin === 'function') TT.store.recordCanteenSpin();
         var idx = TT.campus.pickWheelIndex(options, wheelAngle);
         var winner = options[idx] || options[0];
         if (TT.native) TT.native.haptic('success');
         dom.canteenResult.textContent = '🍽️ 今天就吃：' + winner + '！';
-        checkAndCelebrateBadges(prevBadges, 700);
+        checkAndCelebrateBadges(700);
       }
     }
 
@@ -1824,7 +2176,7 @@
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     }
 
-    var state = TT.store.getStateSnapshot();
+    var state = getDisplayedState();
     var now = getEffectiveNow();
     var sum = TT.campus.getPeriodSummary(state, activeSummaryPeriod, now);
     dom.summaryDateNote.textContent = sum.title + '（' + sum.dateLabel + '）课表小镇数据：';
@@ -1866,7 +2218,7 @@
 
   function renderBadgeWall() {
     if (!TT.growth || !dom.badgeGrid) return;
-    var badges = TT.growth.getBadges(TT.store.getStateSnapshot(), getEffectiveNow());
+    var badges = getComputedBadges();
     var unlockedCount = 0;
     var totalStars = 0;
     var maxStars = badges.length * 4;
@@ -1968,7 +2320,8 @@
       progTrack.className = 'badge-prog-track';
       var progFill = document.createElement('div');
       progFill.className = 'badge-prog-fill tier-' + b.tierKey;
-      progFill.style.width = b.progressPct + '%';
+      var badgeRatio = Math.max(0, Math.min(1, (b.progressPct || 0) / 100));
+      progFill.style.transform = 'scaleX(' + badgeRatio + ')';
       progTrack.appendChild(progFill);
 
       var progEl = document.createElement('div');
@@ -2071,9 +2424,10 @@
     dom.buildingAttendText.textContent = growthInfo.makeupCount > 0
       ? '累计到课 ' + growthInfo.attendCount + ' 次（含补卡 ' + growthInfo.makeupCount + ' 次）'
       : '累计到课 ' + growthInfo.attendCount + ' 次';
-    dom.buildingGrowthFill.style.width = lvInfo.progressPct + '%';
+    var growthRatio = Math.max(0, Math.min(1, (lvInfo.progressPct || 0) / 100));
+    dom.buildingGrowthFill.style.transform = 'scaleX(' + growthRatio + ')';
 
-    if (growthInfo.hasWeeds && !visiting) {
+    if (growthInfo.hasWeeds) {
       dom.buildingWeedNote.textContent = '🌱 门前长了些小杂草，下次打卡就能一键清除';
       dom.buildingWeedNote.hidden = false;
     } else {
@@ -2083,7 +2437,7 @@
 
     dom.buildingLocation.textContent = building.locations.length > 0
       ? building.locations.join(' / ')
-      : (visiting ? '主人隐藏了具体教室地点' : '未填写地点');
+      : '未填写地点';
 
     var periods = state.periods;
     var dayLabels = TT.timetable.DAY_LABELS;
@@ -2153,35 +2507,89 @@
 
   function toggleMoreMenu() {
     var willOpen = dom.moreMenu.hidden;
+    if (willOpen) {
+      updateBadgeMenuLabel();
+    }
     dom.moreMenu.hidden = !willOpen;
     dom.btnMoreMenu.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
   }
 
+  function syncViewPaneVisibility() {
+    if (paneWeek) paneWeek.hidden = currentView !== 'week';
+    if (paneToday) paneToday.hidden = currentView !== 'today';
+    if (paneTown) paneTown.hidden = currentView !== 'town';
+  }
+
   function setView(view) {
-    if (view === 'week' || view === 'today' || view === 'town') {
-      currentView = view;
-    } else {
-      currentView = 'week';
+    var targetView = (view === 'week' || view === 'today' || view === 'town') ? view : 'week';
+    if (targetView === currentView) return;
+
+    if (viewSwitchRafId !== null) {
+      window.cancelAnimationFrame(viewSwitchRafId);
+      viewSwitchRafId = null;
     }
+
+    if (currentView === 'town') {
+      stopTownLoop();
+    }
+
+    currentView = targetView;
     if (currentView !== 'town') {
       placingMode = null;
+      updatePlacingBanner();
     }
     if (TT.native) TT.native.haptic('selection');
     syncViewTabsUI(currentView);
-    renderApp();
+    syncViewPaneVisibility();
+    syncStudyTimer();
+
+    var needsRender = Boolean(dirtyViews[currentView] || (currentView === 'town' && !townPaneMounted));
+    if (needsRender) {
+      viewSwitchRafId = window.requestAnimationFrame(function () {
+        viewSwitchRafId = null;
+        if (currentView !== targetView) return;
+        renderActivePane({ snapWalker: false });
+      });
+    } else if (currentView === 'town') {
+      viewSwitchRafId = window.requestAnimationFrame(function () {
+        viewSwitchRafId = null;
+        if (currentView !== 'town' || !activeTownCanvas) return;
+        var didResize = false;
+        if (townNeedsResizeMeasure || !cachedTownCssW) {
+          if (townMeasureFn) townMeasureFn();
+          townNeedsResizeMeasure = false;
+          didResize = true;
+        }
+        updatePlacingBanner();
+        refreshStudyUI();
+        refreshTimeStatus({ snap: townPendingSnapWalker, forceFullRedraw: didResize });
+        townPendingSnapWalker = false;
+        startTownLoop();
+      });
+    } else if (currentView === 'today' && paneToday && TT.timetable && typeof TT.timetable.refreshTodayDynamic === 'function') {
+      viewSwitchRafId = window.requestAnimationFrame(function () {
+        viewSwitchRafId = null;
+        if (currentView !== 'today') return;
+        var patched = TT.timetable.refreshTodayDynamic(paneToday, getDisplayedState(), getEffectiveNow());
+        if (!patched) {
+          dirtyViews.today = true;
+          renderActivePane({ snapWalker: false });
+        }
+      });
+    }
   }
 
   function openCourseModal(options) {
     if (TT.timetable && typeof TT.timetable.openForm === 'function') {
       rememberModalTrigger();
       TT.timetable.openForm(options || {});
-      pushOpenModal(document.getElementById('course-modal'));
+      pushOpenModal(dom.courseModal);
     }
   }
 
   function handleClearAll() {
     closeMoreMenu();
-    var snap = TT.store.getStateSnapshot();
+    var snap = getDisplayedState();
     var checkinDays = Object.keys(snap.checkins || {}).length;
     var hwCount = (snap.homeworks || []).length;
     var noteCount = (snap.courseNotes || []).length;
@@ -2232,15 +2640,13 @@
           danger: true,
           onConfirm: function () {
             TT.store.clearAll();
+            lastBadgeLevels = Object.create(null);
+            cachedBadgesList = null;
             cancelPlacingMode();
             viewingWeek = null;
             refreshStudyUI();
-            updateBadgeMenuLabel();
             updateHeaderItemsBadge();
             updateCoinDisplays();
-            if (TT.native && typeof TT.native.cancelItemReminders === 'function') {
-              TT.native.cancelItemReminders();
-            }
             syncNativeRemindersQuietly();
             renderApp({ snapWalker: true });
             if (TT.native) TT.native.haptic('warning');
@@ -2327,9 +2733,12 @@
     if (TT.native) TT.native.haptic(updated.completed ? 'success' : 'selection');
     updateHeaderItemsBadge();
     syncNativeItemReminders(false);
-    renderApp({ snapWalker: false });
+    dirtyViews.today = true;
     if (dom.itemsModal && !dom.itemsModal.hidden) {
+      mainViewDirtyWhileItemsModal = true;
       renderItemsModal();
+    } else if (currentView === 'today') {
+      renderActivePane({ snapWalker: false });
     }
     showToast(
       updated.completed
@@ -2346,9 +2755,12 @@
       : TT.store.updateRemark(item.id, { pinToToday: nextPin });
     if (!updated) return;
     if (TT.native) TT.native.haptic('selection');
-    renderApp({ snapWalker: false });
+    dirtyViews.today = true;
     if (dom.itemsModal && !dom.itemsModal.hidden) {
+      mainViewDirtyWhileItemsModal = true;
       renderItemsModal();
+    } else if (currentView === 'today') {
+      renderActivePane({ snapWalker: false });
     }
     showToast(nextPin ? '📌 已放于「今日」页面展示' : '已从「今日」移出（仍保留在「事项」中）');
   }
@@ -2535,7 +2947,9 @@
   function renderItemsModal() {
     if (!dom.itemsModal || !TT.store) return;
     var nowMs = getEffectiveNow().getTime();
-    var activeTerm = TT.store.getActiveTerm ? TT.store.getActiveTerm() : null;
+    var activeTerm = TT.store.getActiveTermMeta
+      ? TT.store.getActiveTermMeta()
+      : (TT.store.getActiveTerm ? TT.store.getActiveTerm() : null);
     var allHomeworks = TT.store.getHomeworks();
     var allNotes = TT.store.getCourseNotes();
     var allRemarks = TT.store.getRemarks();
@@ -2710,6 +3124,12 @@
   function closeItemsModal() {
     if (dom.itemsModal) dom.itemsModal.hidden = true;
     popOpenModal(dom.itemsModal);
+    if (mainViewDirtyWhileItemsModal) {
+      mainViewDirtyWhileItemsModal = false;
+      if (currentView === 'today') {
+        renderActivePane({ snapWalker: false });
+      }
+    }
     restoreFocusIfNoModal();
   }
 
@@ -2743,19 +3163,19 @@
     dom.itemEditorError.hidden = false;
   }
 
-  function renderEditorStars() {
+  function initEditorStars() {
     if (!dom.itemStarsPicker) return;
     dom.itemStarsPicker.textContent = '';
+    editorStarBtns = [];
     var ns = 'http://www.w3.org/2000/svg';
-    var cur = itemEditorState.stars || 0;
+    var xlinkNs = 'http://www.w3.org/1999/xlink';
     for (var s = 1; s <= 6; s++) {
       (function (starVal) {
-        var filled = starVal <= cur;
         var btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'star-pick-btn' + (filled ? ' is-filled' : '');
+        btn.className = 'star-pick-btn';
         btn.setAttribute('role', 'radio');
-        btn.setAttribute('aria-checked', cur === starVal ? 'true' : 'false');
+        btn.setAttribute('aria-checked', 'false');
         btn.setAttribute('aria-label', starVal + ' 颗星重要级');
 
         var svg = document.createElementNS(ns, 'svg');
@@ -2764,9 +3184,10 @@
         svg.setAttribute('height', '26');
         svg.setAttribute('class', 'star-pick-svg');
         svg.setAttribute('aria-hidden', 'true');
-        var path = document.createElementNS(ns, 'path');
-        path.setAttribute('d', 'M12 2.2l2.92 5.92 6.53.95-4.73 4.61 1.12 6.5L12 17.1l-5.84 3.08 1.12-6.5L2.55 9.07l6.53-.95L12 2.2z');
-        svg.appendChild(path);
+        var useEl = document.createElementNS(ns, 'use');
+        useEl.setAttribute('href', '#tt-star');
+        useEl.setAttributeNS(xlinkNs, 'xlink:href', '#tt-star');
+        svg.appendChild(useEl);
         btn.appendChild(svg);
 
         btn.addEventListener('click', function () {
@@ -2775,7 +3196,20 @@
           renderEditorStars();
         });
         dom.itemStarsPicker.appendChild(btn);
+        editorStarBtns.push(btn);
       })(s);
+    }
+  }
+
+  function renderEditorStars() {
+    if (!dom.itemStarsPicker) return;
+    if (editorStarBtns.length !== 6) initEditorStars();
+    var cur = itemEditorState.stars || 0;
+    for (var i = 0; i < editorStarBtns.length; i++) {
+      var starVal = i + 1;
+      var btn = editorStarBtns[i];
+      btn.classList.toggle('is-filled', starVal <= cur);
+      btn.setAttribute('aria-checked', cur === starVal ? 'true' : 'false');
     }
     if (dom.itemStarsLabel) {
       dom.itemStarsLabel.textContent = cur === 0 ? '0 颗星（默认）' : (cur + ' 颗星');
@@ -3042,9 +3476,12 @@
     var kindName = kind === 'homework' ? '作业' : (kind === 'note' ? '记要' : '备注');
     closeItemEditorModal();
     updateHeaderItemsBadge();
-    renderApp({ snapWalker: false });
+    dirtyViews.today = true;
     if (dom.itemsModal && !dom.itemsModal.hidden) {
+      mainViewDirtyWhileItemsModal = true;
       renderItemsModal();
+    } else if (currentView === 'today') {
+      renderActivePane({ snapWalker: false });
     }
     if (TT.native) TT.native.haptic('success');
 
@@ -3095,9 +3532,12 @@
         closeItemEditorModal();
         updateHeaderItemsBadge();
         syncNativeItemReminders(false);
-        renderApp({ snapWalker: false });
+        dirtyViews.today = true;
         if (dom.itemsModal && !dom.itemsModal.hidden) {
+          mainViewDirtyWhileItemsModal = true;
           renderItemsModal();
+        } else if (currentView === 'today') {
+          renderActivePane({ snapWalker: false });
         }
         if (TT.native) TT.native.haptic('warning');
         showToast('已删除' + kindName);
@@ -3106,9 +3546,9 @@
   }
 
   // ==================== 昼夜状态栏、天气条与 60fps 小人动画循环 ====================
-  function updateStatusBarDOM(status, state, now) {
+  function updateStatusBarDOM(status, state, now, precomputedPhase) {
     if (!activeStatusBar) return;
-    var phase = TT.walker.getDayPhase(now);
+    var phase = precomputedPhase || TT.walker.getDayPhase(now);
     activeStatusBar.setAttribute('data-phase', phase.phase);
 
     activeStatusIcon.textContent = isStudyActive ? '📚' : phase.icon;
@@ -3120,7 +3560,7 @@
 
     if (activeStatusAction) {
       activeStatusAction.textContent = '';
-      var target = TT.growth ? TT.growth.getActiveCheckinTarget(now, state) : null;
+      var target = TT.growth ? TT.growth.getActiveCheckinTarget(now, state, status) : null;
       if (target) {
         if (target.checked) {
           var checkedPill = document.createElement('span');
@@ -3169,10 +3609,9 @@
     };
   }
 
-  function drawTownFrame() {
-    if (!activeTownCanvas) return;
+  function drawTownFrame(walkerSnap, forceFullRedraw) {
+    if (currentView !== 'town' || !activeTownCanvas) return;
     var state = getDisplayedState();
-    var now = getEffectiveNow();
     var activeCourseKey = !isStudyActive && currentStatus && currentStatus.course
       ? currentStatus.course.name.trim()
       : null;
@@ -3187,46 +3626,76 @@
       };
     }
 
+    var dayPhase = cachedDayPhase || (TT.walker ? TT.walker.getDayPhase(getEffectiveNow()) : null);
+    if (!cachedTownCssW && activeTownCanvas) {
+      cachedTownCssW = activeTownCanvas.clientWidth || 0;
+    }
+    var snap = walkerSnap !== undefined ? walkerSnap : (walkerCtrl ? walkerCtrl.getSnapshot() : null);
+
     TT.town.render(activeTownCanvas, state, {
       hoveredKey: hoveredTownKey,
-      now: now,
+      dayPhase: dayPhase,
       animTime: animTime,
       activeCourseKey: activeCourseKey,
-      walker: walkerCtrl ? walkerCtrl.getSnapshot() : null,
+      walker: snap,
       levelUpFx: getActiveLevelUpFx(),
       placingPreview: placingPreview,
       growthMap: cachedGrowthMap,
       weather: cachedWeather,
-      readOnly: false
+      readOnly: false,
+      cssWidth: cachedTownCssW > 0 ? cachedTownCssW : undefined,
+      useLabelCache: true,
+      stateVersion: getStoreVersion(),
+      forceFullRedraw: Boolean(forceFullRedraw)
     });
+  }
+
+  function scheduleTownRedraw(forceFull) {
+    if (currentView !== 'town' || !activeTownCanvas) return;
+    if (rafId !== null) {
+      if (forceFull !== false) townCanvasDirty = true;
+      return;
+    }
+    if (townStaticDrawRafId === null) {
+      townStaticDrawRafId = window.requestAnimationFrame(function () {
+        townStaticDrawRafId = null;
+        if (currentView === 'town' && activeTownCanvas) {
+          drawTownFrame(undefined, true);
+        }
+      });
+    }
   }
 
   function refreshTimeStatus(options) {
     var opts = options || {};
     var state = getDisplayedState();
     var now = getEffectiveNow();
-    var buildings = TT.town.computeLayout(state.courses);
+    var buildings = getTownLayout(state.courses);
     currentStatus = TT.walker.getStatus(now, state);
+    cachedDayPhase = TT.walker.getDayPhase(now);
 
     if (TT.growth) {
       cachedGrowthMap = TT.growth.getAllBuildingGrowth(state, now);
       cachedWeather = TT.growth.getWeeklyWeather(now, state);
+      cachedGrowthMetaVersion = getStoreVersion();
+      cachedGrowthMetaDateKey = TT.growth.formatDateKey(now);
+      cachedGrowthMetaTs = now.getTime();
     } else {
       cachedGrowthMap = null;
       cachedWeather = null;
     }
 
-    if (walkerCtrl) {
-      walkerCtrl.sync(currentStatus, buildings, {
+    var ctrl = ensureWalkerCtrl();
+    if (ctrl) {
+      ctrl.sync(currentStatus, buildings, {
         snap: Boolean(opts.snap),
         isStudying: isStudyActive
       });
     }
-    updateStatusBarDOM(currentStatus, state, now);
-    updateBadgeMenuLabel();
+    updateStatusBarDOM(currentStatus, state, now, cachedDayPhase);
 
     if (currentView === 'town' && activeTownCanvas) {
-      drawTownFrame();
+      drawTownFrame(undefined, Boolean(opts.forceFullRedraw));
     }
   }
 
@@ -3235,11 +3704,15 @@
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
+    if (townStaticDrawRafId !== null) {
+      window.cancelAnimationFrame(townStaticDrawRafId);
+      townStaticDrawRafId = null;
+    }
     lastFrameTs = null;
   }
 
   function townFrameLoop(ts) {
-    if (document.hidden || prefersReducedMotion || currentView !== 'town' || !activeTownCanvas) {
+    if (document.hidden || !isAppForeground || prefersReducedMotion || currentView !== 'town' || !activeTownCanvas || getTopOpenModal()) {
       rafId = null;
       lastFrameTs = null;
       return;
@@ -3251,14 +3724,25 @@
 
     var snap = walkerCtrl ? walkerCtrl.step(dt) : null;
 
-    // 流畅帧率策略：小人行走/下雨/升级特效满帧 60fps（~15ms），静止时 30fps（~33ms）保持丝滑不卡顿
+    // 流畅帧率策略：活跃动画（行走/下雨/升级）跟随原生 vsync 满帧；静止时降频至 ~10fps（~98ms 容差）省电
     var isRaining = Boolean(cachedWeather && cachedWeather.type === 'rainy');
     var isActiveAnim = Boolean((snap && snap.moving) || isRaining || levelUpFx);
-    var frameInterval = isActiveAnim ? 15 : 33;
+    var shouldDraw = false;
+    var forceFull = false;
 
-    if (lastDrawTs === 0 || ts - lastDrawTs >= frameInterval) {
+    if (townCanvasDirty) {
+      shouldDraw = true;
+      forceFull = true;
+      townCanvasDirty = false;
+    } else if (isActiveAnim) {
+      shouldDraw = true;
+    } else if (lastDrawTs === 0 || ts - lastDrawTs >= 98) {
+      shouldDraw = true;
+    }
+
+    if (shouldDraw) {
       lastDrawTs = ts;
-      drawTownFrame();
+      drawTownFrame(snap, forceFull);
     }
 
     rafId = window.requestAnimationFrame(townFrameLoop);
@@ -3266,19 +3750,85 @@
 
   function startTownLoop() {
     stopTownLoop();
-    if (document.hidden || prefersReducedMotion || currentView !== 'town' || !activeTownCanvas) return;
+    if (document.hidden || !isAppForeground || prefersReducedMotion || currentView !== 'town' || !activeTownCanvas || getTopOpenModal()) return;
     lastDrawTs = 0;
     rafId = window.requestAnimationFrame(townFrameLoop);
+  }
+
+  function clientToLogicalCached(canvas, clientX, clientY) {
+    if (!canvas) return null;
+    if (!townCanvasRect) {
+      townCanvasRect = canvas.getBoundingClientRect();
+    }
+    if (!townCanvasRect || !townCanvasRect.width || !townCanvasRect.height) return null;
+    var lw = (TT.town && TT.town.LOGICAL_W) || 320;
+    var lh = (TT.town && TT.town.LOGICAL_H) || 240;
+    return {
+      x: ((clientX - townCanvasRect.left) / townCanvasRect.width) * lw,
+      y: ((clientY - townCanvasRect.top) / townCanvasRect.height) * lh
+    };
+  }
+
+  function hitTestTownLogical(lx, ly, state) {
+    var decos = state && Array.isArray(state.decorations) ? state.decorations : [];
+    for (var d = decos.length - 1; d >= 0; d--) {
+      if (Math.abs(lx - decos[d].x) <= 11 && ly >= decos[d].y - 16 && ly <= decos[d].y + 6) {
+        return { type: 'decoration', decoration: decos[d] };
+      }
+    }
+    var courses = state && Array.isArray(state.courses) ? state.courses : [];
+    if (courses.length === 0) {
+      var sign = TT.town && TT.town.EMPTY_SIGN_HIT;
+      if (sign && lx >= sign.x && lx <= sign.x + sign.w && ly >= sign.y && ly <= sign.y + sign.h) {
+        return { type: 'empty-sign' };
+      }
+    } else {
+      var buildings = getTownLayout(courses);
+      for (var i = buildings.length - 1; i >= 0; i--) {
+        var box = buildings[i].hitBox;
+        if (lx >= box.x && lx <= box.x + box.w && ly >= box.y && ly <= box.y + box.h) {
+          return { type: 'building', building: buildings[i] };
+        }
+      }
+    }
+    if (TT.campus && TT.campus.FACILITIES) {
+      var facKeys = ['library', 'canteen', 'playground'];
+      for (var f = 0; f < facKeys.length; f++) {
+        var fac = TT.campus.FACILITIES[facKeys[f]];
+        var fb = fac && fac.hitBox;
+        if (fb && lx >= fb.x && lx <= fb.x + fb.w && ly >= fb.y && ly <= fb.y + fb.h) {
+          return { type: fac.id };
+        }
+      }
+    }
+    var dorm = TT.town && TT.town.DORM_SLOT && TT.town.DORM_SLOT.hitBox;
+    if (dorm && lx >= dorm.x && lx <= dorm.x + dorm.w && ly >= dorm.y && ly <= dorm.y + dorm.h) {
+      return { type: 'dorm' };
+    }
+    return null;
   }
 
   // ==================== 小镇视图渲染与交互 ====================
   function renderTownView(container, state, options) {
     var opts = options || {};
     var visiting = isVisiting();
+    stopTownLoop();
+    if (townZoomRafId !== null) {
+      window.cancelAnimationFrame(townZoomRafId);
+      townZoomRafId = null;
+    }
+    if (townPointerRafId !== null) {
+      window.cancelAnimationFrame(townPointerRafId);
+      townPointerRafId = null;
+    }
     container.textContent = '';
     hoveredTownKey = null;
+    townCanvasRect = null;
+    townCanvasDirty = false;
+    lastStudyBannerHidden = null;
+    lastStudyBannerText = '';
 
-    var buildings = TT.town.computeLayout(state.courses);
+    var buildings = getTownLayout(state.courses);
     var isEmpty = buildings.length === 0;
 
     var card = document.createElement('section');
@@ -3493,10 +4043,6 @@
     container.appendChild(card);
 
     activeTownCanvas = canvas;
-    updatePlacingBanner();
-    refreshStudyUI();
-    refreshTimeStatus({ snap: Boolean(opts.snapWalker) });
-    startTownLoop();
 
     // 画布双指缩放 & 放大后拖拽平移（双击或点击复位按钮还原 1×）
     var zoomState = { scale: 1, tx: 0, ty: 0 };
@@ -3508,47 +4054,67 @@
     var panOriginTy = 0;
     var gestureConsumedTap = false;
     var lastTapTs = 0;
+    var cachedWrapW = canvasWrap.clientWidth || 320;
+    var cachedWrapH = canvasWrap.clientHeight || 240;
+    var lastZoomResetHidden = true;
+    var lastWrapTouchAction = 'pan-y';
+    var lastIsZooming = false;
+    var touchMoveActive = false;
 
-    function applyTownTransform() {
-      var wrapW = canvasWrap.clientWidth || 320;
-      var wrapH = canvasWrap.clientHeight || 240;
-      var maxTx = Math.max(0, (wrapW * (zoomState.scale - 1)) / 2);
-      var maxTy = Math.max(0, (wrapH * (zoomState.scale - 1)) / 2);
+    townMeasureFn = function () {
+      if (!activeTownCanvas || !canvasWrap) return;
+      var w = activeTownCanvas.clientWidth || 0;
+      if (w > 0) cachedTownCssW = w;
+      var ww = canvasWrap.clientWidth || 0;
+      var wh = canvasWrap.clientHeight || 0;
+      if (ww > 0) cachedWrapW = ww;
+      if (wh > 0) cachedWrapH = wh;
+      townCanvasRect = null;
+    };
+    townMeasureFn();
+
+    updatePlacingBanner();
+    refreshStudyUI();
+    refreshTimeStatus({ snap: Boolean(opts.snapWalker), forceFullRedraw: true });
+    startTownLoop();
+
+    function commitTownTransform() {
+      townZoomRafId = null;
+      var maxTx = Math.max(0, (cachedWrapW * (zoomState.scale - 1)) / 2);
+      var maxTy = Math.max(0, (cachedWrapH * (zoomState.scale - 1)) / 2);
       zoomState.tx = Math.max(-maxTx, Math.min(maxTx, zoomState.tx));
       zoomState.ty = Math.max(-maxTy, Math.min(maxTy, zoomState.ty));
-      canvas.style.transform = zoomState.scale > 1.01
+
+      var isZooming = zoomState.scale > 1.01;
+      if (isZooming !== lastIsZooming) {
+        lastIsZooming = isZooming;
+        canvas.classList.toggle('is-zooming', isZooming);
+      }
+      canvas.style.transform = isZooming
         ? 'translate3d(' + zoomState.tx.toFixed(1) + 'px,' + zoomState.ty.toFixed(1) + 'px,0) scale(' + zoomState.scale.toFixed(3) + ')'
         : '';
-      zoomResetBtn.hidden = zoomState.scale <= 1.04;
-      canvasWrap.style.touchAction = zoomState.scale > 1.04 ? 'none' : 'pan-y';
+
+      var nextResetHidden = zoomState.scale <= 1.04;
+      if (nextResetHidden !== lastZoomResetHidden) {
+        lastZoomResetHidden = nextResetHidden;
+        zoomResetBtn.hidden = nextResetHidden;
+      }
+
+      var nextTouchAction = zoomState.scale > 1.04 ? 'none' : 'pan-y';
+      if (nextTouchAction !== lastWrapTouchAction) {
+        lastWrapTouchAction = nextTouchAction;
+        canvasWrap.style.touchAction = nextTouchAction;
+      }
+      townCanvasRect = null;
     }
 
-    zoomResetBtn.addEventListener('click', function () {
-      zoomState.scale = 1;
-      zoomState.tx = 0;
-      zoomState.ty = 0;
-      applyTownTransform();
-    });
-
-    canvasWrap.addEventListener('touchstart', function (ev) {
-      if (ev.touches.length === 2) {
-        var dx = ev.touches[0].clientX - ev.touches[1].clientX;
-        var dy = ev.touches[0].clientY - ev.touches[1].clientY;
-        pinchStartDist = Math.hypot(dx, dy);
-        pinchStartScale = zoomState.scale;
-        gestureConsumedTap = true;
-      } else if (ev.touches.length === 1 && zoomState.scale > 1.04) {
-        panStartX = ev.touches[0].clientX;
-        panStartY = ev.touches[0].clientY;
-        panOriginTx = zoomState.tx;
-        panOriginTy = zoomState.ty;
-        gestureConsumedTap = false;
-      } else {
-        gestureConsumedTap = false;
+    function scheduleTownTransform() {
+      if (townZoomRafId === null) {
+        townZoomRafId = window.requestAnimationFrame(commitTownTransform);
       }
-    }, { passive: true });
+    }
 
-    canvasWrap.addEventListener('touchmove', function (ev) {
+    function onTownTouchMove(ev) {
       if (ev.touches.length === 2 && pinchStartDist > 0) {
         ev.preventDefault();
         var dx = ev.touches[0].clientX - ev.touches[1].clientX;
@@ -3556,7 +4122,7 @@
         var dist = Math.hypot(dx, dy);
         zoomState.scale = Math.max(1, Math.min(2.5, pinchStartScale * (dist / pinchStartDist)));
         gestureConsumedTap = true;
-        applyTownTransform();
+        scheduleTownTransform();
       } else if (ev.touches.length === 1 && zoomState.scale > 1.04) {
         var mdx = ev.touches[0].clientX - panStartX;
         var mdy = ev.touches[0].clientY - panStartY;
@@ -3565,23 +4131,91 @@
           gestureConsumedTap = true;
           zoomState.tx = panOriginTx + mdx;
           zoomState.ty = panOriginTy + mdy;
-          applyTownTransform();
+          scheduleTownTransform();
         }
       }
-    }, { passive: false });
+    }
+
+    function enableTownTouchMove() {
+      if (!touchMoveActive) {
+        touchMoveActive = true;
+        canvasWrap.addEventListener('touchmove', onTownTouchMove, { passive: false });
+      }
+    }
+
+    function disableTownTouchMove() {
+      if (touchMoveActive) {
+        touchMoveActive = false;
+        canvasWrap.removeEventListener('touchmove', onTownTouchMove);
+      }
+    }
+
+    zoomResetBtn.addEventListener('click', function () {
+      zoomState.scale = 1;
+      zoomState.tx = 0;
+      zoomState.ty = 0;
+      disableTownTouchMove();
+      if (townZoomRafId !== null) {
+        window.cancelAnimationFrame(townZoomRafId);
+        townZoomRafId = null;
+      }
+      commitTownTransform();
+    });
+
+    canvasWrap.addEventListener('touchstart', function (ev) {
+      var ww = canvasWrap.clientWidth || 0;
+      var wh = canvasWrap.clientHeight || 0;
+      if (ww > 0) cachedWrapW = ww;
+      if (wh > 0) cachedWrapH = wh;
+
+      if (ev.touches.length === 2) {
+        var dx = ev.touches[0].clientX - ev.touches[1].clientX;
+        var dy = ev.touches[0].clientY - ev.touches[1].clientY;
+        pinchStartDist = Math.hypot(dx, dy);
+        pinchStartScale = zoomState.scale;
+        gestureConsumedTap = true;
+        enableTownTouchMove();
+      } else if (ev.touches.length === 1 && zoomState.scale > 1.04) {
+        panStartX = ev.touches[0].clientX;
+        panStartY = ev.touches[0].clientY;
+        panOriginTx = zoomState.tx;
+        panOriginTy = zoomState.ty;
+        gestureConsumedTap = false;
+        enableTownTouchMove();
+      } else {
+        gestureConsumedTap = false;
+        disableTownTouchMove();
+      }
+    }, { passive: true });
 
     canvasWrap.addEventListener('touchend', function (ev) {
       if (ev.touches.length < 2) pinchStartDist = 0;
-      if (ev.touches.length === 0 && !gestureConsumedTap && zoomState.scale > 1.04) {
-        var nowMs = Date.now();
-        if (nowMs - lastTapTs < 280) {
-          zoomState.scale = 1;
-          zoomState.tx = 0;
-          zoomState.ty = 0;
-          applyTownTransform();
-          gestureConsumedTap = true;
+      if (ev.touches.length === 0) {
+        if (!gestureConsumedTap && zoomState.scale > 1.04) {
+          var nowMs = Date.now();
+          if (nowMs - lastTapTs < 280) {
+            zoomState.scale = 1;
+            zoomState.tx = 0;
+            zoomState.ty = 0;
+            if (townZoomRafId !== null) {
+              window.cancelAnimationFrame(townZoomRafId);
+              townZoomRafId = null;
+            }
+            commitTownTransform();
+            gestureConsumedTap = true;
+          }
+          lastTapTs = nowMs;
         }
-        lastTapTs = nowMs;
+        if (zoomState.scale <= 1.04) {
+          disableTownTouchMove();
+        }
+      }
+    }, { passive: true });
+
+    canvasWrap.addEventListener('touchcancel', function () {
+      pinchStartDist = 0;
+      if (zoomState.scale <= 1.04) {
+        disableTownTouchMove();
       }
     }, { passive: true });
 
@@ -3597,7 +4231,7 @@
         var pt = TT.town.clientToLogical(canvas, ev.clientX, ev.clientY);
         if (!pt) return;
         if (placingMode.kind === 'buy') {
-          var prevBadgesDeco = snapshotBadges();
+          ensureBadgeBaseline();
           var buyRes = TT.campus.buyAndPlaceDecoration(placingMode.type, pt.x, pt.y);
           if (!buyRes.ok) {
             showToast(buyRes.reason || '此处无法放置');
@@ -3605,10 +4239,10 @@
           }
           cancelPlacingMode();
           updateCoinDisplays();
-          drawTownFrame();
+          drawTownFrame(undefined, true);
           if (TT.native) TT.native.haptic('success');
           showToast('已放置「' + buyRes.item.name + '」，花费 ' + buyRes.item.price + ' 金币');
-          checkAndCelebrateBadges(prevBadgesDeco, 1200);
+          checkAndCelebrateBadges(1200);
         } else if (placingMode.kind === 'move') {
           var moveRes = TT.campus.movePlacedDecoration(placingMode.decoId, pt.x, pt.y);
           if (!moveRes.ok) {
@@ -3616,7 +4250,7 @@
             return;
           }
           cancelPlacingMode();
-          drawTownFrame();
+          drawTownFrame(undefined, true);
           if (TT.native) TT.native.haptic('selection');
           showToast('装饰位置已更新');
         }
@@ -3644,27 +4278,31 @@
       }
     });
 
-    canvas.addEventListener('pointermove', function (ev) {
-      if (ev.pointerType !== 'mouse') return;
+    var pendingPointerX = 0;
+    var pendingPointerY = 0;
+
+    function processTownPointerMove() {
+      townPointerRafId = null;
+      if (currentView !== 'town' || !activeTownCanvas) return;
       var latestState = getDisplayedState();
+      var pt = clientToLogicalCached(canvas, pendingPointerX, pendingPointerY);
+      if (!pt) return;
 
       if (!visiting && placingMode) {
-        var pt = TT.town.clientToLogical(canvas, ev.clientX, ev.clientY);
-        if (pt) {
-          var check = TT.campus.canPlaceAt(
-            pt.x,
-            pt.y,
-            latestState,
-            placingMode.kind === 'move' ? placingMode.decoId : null
-          );
-          placingMode.preview = { x: pt.x, y: pt.y, valid: check.ok };
-          canvas.style.cursor = check.ok ? 'crosshair' : 'not-allowed';
-          drawTownFrame();
-        }
+        var check = TT.campus.canPlaceAt(
+          pt.x,
+          pt.y,
+          latestState,
+          placingMode.kind === 'move' ? placingMode.decoId : null
+        );
+        placingMode.preview = { x: pt.x, y: pt.y, valid: check.ok };
+        var nextPlaceCursor = check.ok ? 'crosshair' : 'not-allowed';
+        if (canvas.style.cursor !== nextPlaceCursor) canvas.style.cursor = nextPlaceCursor;
+        scheduleTownRedraw(true);
         return;
       }
 
-      var hit = TT.town.hitTest(canvas, ev.clientX, ev.clientY, latestState);
+      var hit = hitTestTownLogical(pt.x, pt.y, latestState);
       var nextKey = null;
       if (hit) {
         if (hit.type === 'decoration') nextKey = 'deco:' + hit.decoration.id;
@@ -3675,57 +4313,62 @@
         else if (hit.type === 'playground') nextKey = '__playground__';
         else nextKey = hit.building.key;
       }
-      canvas.style.cursor = nextKey ? 'pointer' : 'default';
+      var nextHoverCursor = nextKey ? 'pointer' : 'default';
+      if (canvas.style.cursor !== nextHoverCursor) canvas.style.cursor = nextHoverCursor;
       if (nextKey !== hoveredTownKey) {
         hoveredTownKey = nextKey;
-        drawTownFrame();
+        scheduleTownRedraw(true);
+      }
+    }
+
+    canvas.addEventListener('pointermove', function (ev) {
+      if (ev.pointerType !== 'mouse') return;
+      pendingPointerX = ev.clientX;
+      pendingPointerY = ev.clientY;
+      if (townPointerRafId === null) {
+        townPointerRafId = window.requestAnimationFrame(processTownPointerMove);
       }
     });
 
     canvas.addEventListener('pointerleave', function () {
+      if (townPointerRafId !== null) {
+        window.cancelAnimationFrame(townPointerRafId);
+        townPointerRafId = null;
+      }
+      townCanvasRect = null;
       if (placingMode && placingMode.preview) {
         placingMode.preview = null;
-        drawTownFrame();
+        scheduleTownRedraw(true);
       }
       if (hoveredTownKey !== null) {
         hoveredTownKey = null;
-        canvas.style.cursor = 'default';
-        drawTownFrame();
+        if (canvas.style.cursor !== 'default') canvas.style.cursor = 'default';
+        scheduleTownRedraw(true);
       }
     });
   }
 
-  function renderApp(options) {
-    stopTownLoop();
-    activeTownCanvas = null;
-    activeStatusBar = null;
-    activeStatusAction = null;
-    activeWeatherPill = null;
-    activeCoinPill = null;
-    activeStudyBanner = null;
-    activePlacingBanner = null;
-    activePlacingBannerIcon = null;
-    activePlacingBannerText = null;
-
-    var state = getDisplayedState();
-    if (currentView === 'town') {
-      renderTownView(dom.mainContent, state, options);
-      return;
-    }
-
+  function renderTimetablePane(paneEl, viewName, state, options) {
     var opts = options || {};
     var now = getEffectiveNow();
-    var activeTermMeta = TT.store.getActiveTerm ? TT.store.getActiveTerm() : null;
-    var adjacentTerms = TT.store.getAdjacentTerms ? TT.store.getAdjacentTerms() : { prev: null, next: null, total: 1 };
+    var activeTermMeta = TT.store.getActiveTermMeta
+      ? TT.store.getActiveTermMeta()
+      : (TT.store.getActiveTerm ? TT.store.getActiveTerm() : null);
+    var adjacentTerms = TT.store.getAdjacentTermMeta
+      ? TT.store.getAdjacentTermMeta()
+      : (TT.store.getAdjacentTerms ? TT.store.getAdjacentTerms() : { prev: null, next: null, total: 1 });
+    var termsCount = (adjacentTerms && typeof adjacentTerms.total === 'number')
+      ? adjacentTerms.total
+      : (state && Array.isArray(state.terms) ? state.terms.length : 1);
     var naturalRes = TT.store.findNaturalTermForDate ? TT.store.findNaturalTermForDate(now) : null;
-    TT.timetable.render(dom.mainContent, currentView, state, {
+    TT.timetable.render(paneEl, viewName, state, {
       now: now,
       readOnly: false,
       viewingWeek: getActiveViewingWeek(state, now),
       weekTransition: opts.weekTransition || null,
       activeTerm: activeTermMeta,
       adjacentTerms: adjacentTerms,
-      termsCount: adjacentTerms.total || 1,
+      termsCount: termsCount,
       naturalTerm: naturalRes && naturalRes.reason === 'in_range' ? naturalRes.term : null,
       onOpenTermSwitcher: openTermSwitcher,
       onSwitchTerm: function (termId) {
@@ -3733,12 +4376,12 @@
       },
       onCrossTermChange: handleCrossTermChange,
       onWeekChange: function (nextW, animMeta) {
-        var prevW = getActiveViewingWeek(state, now);
+        var prevW = getActiveViewingWeek(getDisplayedState(), getEffectiveNow());
         if (nextW === prevW) return;
         var dir = animMeta && animMeta.dir ? animMeta.dir : (nextW > prevW ? 1 : -1);
         var fromOffsetPx = animMeta && typeof animMeta.fromOffsetPx === 'number' ? animMeta.fromOffsetPx : 0;
         viewingWeek = nextW;
-        renderApp({ weekTransition: { dir: dir, fromOffsetPx: fromOffsetPx } });
+        renderApp({ weekTransition: { dir: dir, fromOffsetPx: fromOffsetPx }, onlyWeek: true });
       },
       onOpenSemesterSettings: openSemesterModal,
       onOpenPeriodsSettings: openPeriodsModal,
@@ -3780,6 +4423,63 @@
         openItemsModal(tab || 'homework');
       }
     });
+  }
+
+  function renderActivePane(options) {
+    var opts = options || {};
+    syncViewPaneVisibility();
+    var state = getDisplayedState();
+
+    if (currentView === 'town') {
+      ensureWalkerCtrl();
+      if (dirtyViews.town || !townPaneMounted) {
+        var shouldSnap = Boolean(opts.snapWalker || townPendingSnapWalker || !townPaneMounted);
+        townPendingSnapWalker = false;
+        renderTownView(paneTown || dom.mainContent, state, { snapWalker: shouldSnap });
+        townPaneMounted = true;
+        dirtyViews.town = false;
+        townNeedsResizeMeasure = false;
+      } else {
+        var resized = false;
+        if (townNeedsResizeMeasure || !cachedTownCssW) {
+          if (townMeasureFn) townMeasureFn();
+          townNeedsResizeMeasure = false;
+          resized = true;
+        }
+        updatePlacingBanner();
+        refreshStudyUI();
+        refreshTimeStatus({ snap: Boolean(opts.snapWalker || townPendingSnapWalker), forceFullRedraw: resized });
+        townPendingSnapWalker = false;
+        startTownLoop();
+      }
+      return;
+    }
+
+    stopTownLoop();
+    if (currentView === 'week') {
+      renderTimetablePane(paneWeek || dom.mainContent, 'week', state, opts);
+      dirtyViews.week = false;
+    } else if (currentView === 'today') {
+      renderTimetablePane(paneToday || dom.mainContent, 'today', state, opts);
+      dirtyViews.today = false;
+    }
+  }
+
+  function renderApp(options) {
+    var opts = options || {};
+    if (viewSwitchRafId !== null) {
+      window.cancelAnimationFrame(viewSwitchRafId);
+      viewSwitchRafId = null;
+    }
+    if (opts.onlyWeek) {
+      dirtyViews.week = true;
+    } else {
+      markAllViewsDirty();
+      if (opts.snapWalker && currentView !== 'town') {
+        townPendingSnapWalker = true;
+      }
+    }
+    renderActivePane(opts);
   }
 
   function bindGlobalEvents() {
@@ -4038,7 +4738,7 @@
           showToast('🔔 已关闭课前 15 分钟提醒');
           return;
         }
-        TT.native.syncClassReminders(TT.store.getStateSnapshot(), true).then(function (res) {
+        TT.native.syncClassReminders(getDisplayedState(), true).then(function (res) {
           if (res && res.ok) {
             if (TT.native) TT.native.haptic('success');
             showToast(
@@ -4102,9 +4802,15 @@
     }
 
     dom.btnDownloadPoster.addEventListener('click', function () {
+      var fullCanvas = renderFullExportPosterCanvas();
+      if (!fullCanvas) return;
+      var nick = TT.store.getNickname();
       if (TT.native && typeof TT.native.savePosterToGallery === 'function') {
-        TT.native.savePosterToGallery(dom.posterCanvas, TT.store.getNickname())
+        posterExportBusyCount += 1;
+        TT.native.savePosterToGallery(fullCanvas, nick)
           .then(function (res) {
+            posterExportBusyCount = Math.max(0, posterExportBusyCount - 1);
+            releaseExportPosterCanvas();
             if (res && res.mode === 'gallery') {
               showToast('💾 海报已保存到手机相册（Pictures/课表小镇）', true);
             } else {
@@ -4112,24 +4818,53 @@
             }
           })
           .catch(function () {
+            posterExportBusyCount = Math.max(0, posterExportBusyCount - 1);
+            releaseExportPosterCanvas();
             showToast('保存海报失败，请稍后重试');
           });
+      } else if (typeof TT.share.canvasToBlob === 'function') {
+        posterExportBusyCount += 1;
+        TT.share.canvasToBlob(fullCanvas, 'image/png')
+          .then(function (blob) {
+            TT.share.downloadPoster(fullCanvas, nick, blob);
+            posterExportBusyCount = Math.max(0, posterExportBusyCount - 1);
+            releaseExportPosterCanvas();
+            showToast('海报 PNG 已开始下载');
+          })
+          .catch(function () {
+            TT.share.downloadPoster(fullCanvas, nick);
+            posterExportBusyCount = Math.max(0, posterExportBusyCount - 1);
+            releaseExportPosterCanvas();
+            showToast('海报 PNG 已开始下载');
+          });
       } else {
-        TT.share.downloadPoster(dom.posterCanvas, TT.store.getNickname());
+        TT.share.downloadPoster(fullCanvas, nick);
+        releaseExportPosterCanvas();
         showToast('海报 PNG 已开始下载');
       }
     });
 
     if (dom.btnSharePoster) {
       dom.btnSharePoster.addEventListener('click', function () {
+        var fullCanvas = renderFullExportPosterCanvas();
+        if (!fullCanvas) return;
+        var nick = TT.store.getNickname();
         if (TT.native && typeof TT.native.sharePosterImage === 'function') {
-          TT.native.sharePosterImage(dom.posterCanvas, TT.store.getNickname())
+          posterExportBusyCount += 1;
+          TT.native.sharePosterImage(fullCanvas, nick)
             .then(function (res) {
+              posterExportBusyCount = Math.max(0, posterExportBusyCount - 1);
+              releaseExportPosterCanvas();
               if (res && res.mode === 'clipboard') {
                 showToast('海报已复制到剪贴板，快去粘贴分享吧！', true);
               }
             })
-            .catch(function () {});
+            .catch(function () {
+              posterExportBusyCount = Math.max(0, posterExportBusyCount - 1);
+              releaseExportPosterCanvas();
+            });
+        } else {
+          releaseExportPosterCanvas();
         }
       });
     }
@@ -4304,7 +5039,7 @@
       }
 
       function doImport() {
-        var prevBadgesImp = snapshotBadges();
+        ensureBadgeBaseline();
         var res = TT.store.importCoursesToTerm(selected, {
           targetTermKey: termItem.key,
           targetLabel: termItem.label,
@@ -4320,7 +5055,6 @@
         if (res.switchedToTarget) {
           viewingWeek = null;
         }
-        updateBadgeMenuLabel();
         updateHeaderItemsBadge();
         syncNativeRemindersQuietly();
         renderApp({ snapWalker: true });
@@ -4343,7 +5077,7 @@
         } else {
           showToast('🎉 成功导入「' + termItem.label + '」' + res.addedCount + ' 个课程时段' + periodSuffix + '！', true);
         }
-        checkAndCelebrateBadges(prevBadgesImp, 1600);
+        checkAndCelebrateBadges(1600);
       }
 
       if (existingTarget && mode === 'replace' && existingTarget.slotCount > 0) {
@@ -4511,8 +5245,9 @@
     });
 
     dom.btnFinishStudy.addEventListener('click', function () {
-      var prevBadgesStudy = snapshotBadges();
+      ensureBadgeBaseline();
       var res = TT.campus.finishStudy(getEffectiveNow());
+      lastLibStatsVersion = -1;
       refreshStudyUI();
       updateCoinDisplays();
       if (dom.shopModal && !dom.shopModal.hidden) renderShopGrid();
@@ -4527,7 +5262,7 @@
       } else {
         showToast('📚 已记录 ' + res.minutes + ' 分钟图书馆专注（满 5 分钟可得 1 金币）');
       }
-      if (res.recorded) checkAndCelebrateBadges(prevBadgesStudy, 1500);
+      if (res.recorded) checkAndCelebrateBadges(1500);
     });
 
     dom.btnCancelStudy.addEventListener('click', function () {
@@ -4552,7 +5287,7 @@
     }
     dom.runForm.addEventListener('submit', function (ev) {
       ev.preventDefault();
-      var prevBadgesRun = snapshotBadges();
+      ensureBadgeBaseline();
       var res = TT.campus.logTodayRun(dom.runKmInput.value, getEffectiveNow());
       if (!res.ok) {
         dom.runFormError.textContent = res.reason;
@@ -4564,7 +5299,7 @@
       renderPlaygroundModalBody();
       if (TT.native) TT.native.haptic('success');
       showToast('🏃 已记录今日校园跑 ' + res.record.km.toFixed(2) + ' 公里！本学期累计第 ' + res.stats.count + ' 次', true);
-      checkAndCelebrateBadges(prevBadgesRun, 1500);
+      checkAndCelebrateBadges(1500);
     });
     dom.playgroundCloseIcon.addEventListener('click', closePlaygroundModal);
     dom.playgroundCloseBtn.addEventListener('click', closePlaygroundModal);
@@ -4596,7 +5331,7 @@
       closeDecoModal();
       if (res.ok) {
         updateCoinDisplays();
-        drawTownFrame();
+        drawTownFrame(undefined, true);
         var itemName = res.item ? res.item.name : '装饰';
         if (res.capped && res.refunded === 0) {
           showToast('已回收「' + itemName + '」（金币已达 99999 上限，未再增加）');
@@ -4620,7 +5355,7 @@
         showToast('请输入菜品名称');
         return;
       }
-      var list = TT.store.getCanteenOptions();
+      var list = TT.store.getCanteenOptions().slice();
       if (list.indexOf(val) !== -1) {
         showToast('菜单里已经有「' + val + '」啦');
         return;
@@ -4705,7 +5440,9 @@
     window.addEventListener('storage', function (ev) {
       if (ev.key && ev.key !== TT.store.STORAGE_KEY) return;
       TT.store.load();
-      updateBadgeMenuLabel();
+      lastBadgeLevels = null;
+      cachedBadgesList = null;
+      lastLibStatsVersion = -1;
       updateHeaderItemsBadge();
       updateCoinDisplays();
       refreshStudyUI();
@@ -4715,28 +5452,41 @@
 
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) {
-        stopTownLoop();
+        handleAppBackground();
       } else {
-        refreshStudyUI();
-        updateHeaderItemsBadge();
-        syncNativeItemReminders(false);
-        if (currentView === 'town' && activeTownCanvas) {
-          refreshTimeStatus({ snap: false });
-          startTownLoop();
-        } else if ((currentView === 'today' || currentView === 'week') && !getTopOpenModal()) {
-          renderApp({ snapWalker: false });
-        } else if (dom.itemsModal && !dom.itemsModal.hidden && (!dom.itemEditorModal || dom.itemEditorModal.hidden)) {
-          renderItemsModal();
-        }
+        handleAppForeground();
       }
     });
 
+    window.addEventListener('pagehide', function () {
+      if (TT.native && typeof TT.native.flushBackup === 'function') {
+        TT.native.flushBackup();
+      }
+    });
+
+    if (TT.native && typeof TT.native.onLifecycleChange === 'function') {
+      TT.native.onLifecycleChange(function (isActive) {
+        if (isActive) {
+          handleAppForeground();
+        } else {
+          handleAppBackground();
+        }
+      });
+    }
+
+    window.addEventListener('scroll', function () {
+      townCanvasRect = null;
+    }, { passive: true });
+
     window.addEventListener('resize', function () {
-      if (currentView !== 'town' || !activeTownCanvas) return;
       if (resizeTimer) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(function () {
+        townCanvasRect = null;
         if (currentView === 'town' && activeTownCanvas) {
-          drawTownFrame();
+          if (townMeasureFn) townMeasureFn();
+          drawTownFrame(undefined, true);
+        } else if (townPaneMounted) {
+          townNeedsResizeMeasure = true;
         }
       }, 80);
     });
@@ -4799,8 +5549,137 @@
     }
   }
 
+  // ==================== 30s 状态定时与原生前后台生命周期 ====================
+  function stopStatusTimer() {
+    if (statusIntervalId) {
+      window.clearInterval(statusIntervalId);
+      statusIntervalId = null;
+    }
+  }
+
+  function onStatusTick() {
+    if (!isAppForeground || document.hidden) {
+      stopStatusTimer();
+      return;
+    }
+    var nowTick = getEffectiveNow();
+    var curDateKey = TT.growth ? TT.growth.formatDateKey(nowTick) : '';
+    var dateChanged = Boolean(lastTickDateKey && curDateKey && curDateKey !== lastTickDateKey);
+    lastTickDateKey = curDateKey;
+
+    if (dateChanged) {
+      markAllViewsDirty();
+      viewingWeek = null;
+      cachedBadgesList = null;
+    }
+
+    if (currentView === 'town') {
+      if (activeTownCanvas) {
+        refreshTimeStatus({ snap: false });
+      }
+    } else if (currentView === 'today' && !getTopOpenModal()) {
+      if (!dateChanged && !dirtyViews.today && paneToday && TT.timetable && typeof TT.timetable.refreshTodayDynamic === 'function') {
+        var patched = TT.timetable.refreshTodayDynamic(paneToday, getDisplayedState(), nowTick);
+        if (!patched) {
+          dirtyViews.today = true;
+          renderActivePane({ snapWalker: false });
+        }
+      } else {
+        dirtyViews.today = true;
+        renderActivePane({ snapWalker: false });
+      }
+    } else if (currentView === 'week' && dateChanged && !getTopOpenModal()) {
+      dirtyViews.week = true;
+      renderActivePane({ snapWalker: false });
+    }
+
+    maybeSyncHomeworkRemindersOnTick(nowTick, dateChanged);
+  }
+
+  function startStatusTimer() {
+    stopStatusTimer();
+    if (!isAppForeground || document.hidden) return;
+    statusIntervalId = window.setInterval(onStatusTick, 30000);
+  }
+
+  function handleAppBackground() {
+    if (TT.native && typeof TT.native.flushBackup === 'function') {
+      TT.native.flushBackup();
+    }
+    if (!isAppForeground) return;
+    isAppForeground = false;
+    stopTownLoop();
+    stopStudyTimer();
+    stopStatusTimer();
+    if (wheelRafId !== null) {
+      window.cancelAnimationFrame(wheelRafId);
+      wheelRafId = null;
+      wheelSpinning = false;
+      if (dom.btnSpinWheel) dom.btnSpinWheel.disabled = false;
+    }
+    if (townZoomRafId !== null) {
+      window.cancelAnimationFrame(townZoomRafId);
+      townZoomRafId = null;
+    }
+    if (townPointerRafId !== null) {
+      window.cancelAnimationFrame(townPointerRafId);
+      townPointerRafId = null;
+    }
+  }
+
+  function handleAppForeground() {
+    if (document.hidden) return;
+    if (isAppForeground) return;
+    isAppForeground = true;
+    startStatusTimer();
+    refreshStudyUI();
+    updateHeaderItemsBadge();
+
+    var nowResume = getEffectiveNow();
+    var curDateKey = TT.growth ? TT.growth.formatDateKey(nowResume) : '';
+    var dateChanged = Boolean(lastTickDateKey && curDateKey && curDateKey !== lastTickDateKey);
+    lastTickDateKey = curDateKey;
+    if (dateChanged) {
+      markAllViewsDirty();
+      viewingWeek = null;
+      cachedBadgesList = null;
+    }
+
+    maybeSyncHomeworkRemindersOnTick(nowResume, dateChanged);
+
+    if (currentView === 'town') {
+      if (dirtyViews.town || !townPaneMounted) {
+        renderActivePane({ snapWalker: false });
+      } else if (activeTownCanvas) {
+        var didResize = false;
+        if (townNeedsResizeMeasure || !cachedTownCssW) {
+          if (townMeasureFn) townMeasureFn();
+          townNeedsResizeMeasure = false;
+          didResize = true;
+        }
+        refreshTimeStatus({ snap: false, forceFullRedraw: didResize });
+        startTownLoop();
+      }
+    } else if (currentView === 'today' && !getTopOpenModal()) {
+      if (!dateChanged && !dirtyViews.today && paneToday && TT.timetable && typeof TT.timetable.refreshTodayDynamic === 'function') {
+        var patched = TT.timetable.refreshTodayDynamic(paneToday, getDisplayedState(), nowResume);
+        if (!patched) {
+          dirtyViews.today = true;
+          renderActivePane({ snapWalker: false });
+        }
+      } else {
+        renderActivePane({ snapWalker: false });
+      }
+    } else if (currentView === 'week' && (dateChanged || dirtyViews.week) && !getTopOpenModal()) {
+      renderActivePane({ snapWalker: false });
+    } else if (dom.itemsModal && !dom.itemsModal.hidden && (!dom.itemEditorModal || dom.itemEditorModal.hidden)) {
+      renderItemsModal();
+    }
+  }
+
   function init() {
     dom.mainContent = document.getElementById('main-content');
+    dom.courseModal = document.getElementById('course-modal');
     dom.btnOpenItems = document.getElementById('btn-open-items');
     dom.headerItemsBadge = document.getElementById('header-items-badge');
     dom.btnMoreMenu = document.getElementById('btn-more-menu');
@@ -4929,7 +5808,7 @@
     dom.runSemesterKm = document.getElementById('run-semester-km');
     dom.runForm = document.getElementById('run-form');
     dom.runKmInput = document.getElementById('run-km-input');
-    dom.runChipBtns = document.querySelectorAll('.run-chip-btn');
+    dom.runChipBtns = document.querySelectorAll('#playground-modal .run-chip-btn');
     dom.runFormError = document.getElementById('run-form-error');
     dom.runHistoryList = document.getElementById('run-history-list');
     dom.playgroundCloseIcon = document.getElementById('playground-modal-close');
@@ -5061,6 +5940,29 @@
     dom.itemEditorClose = document.getElementById('item-editor-close');
     dom.itemEditorCancel = document.getElementById('item-editor-cancel');
 
+    // 初始化 3 个常驻视图容器（Keep-Alive：周视图 / 今日 / 小镇）与编辑器 6 颗星按钮
+    if (dom.mainContent) {
+      dom.mainContent.textContent = '';
+      paneWeek = document.createElement('div');
+      paneWeek.id = 'pane-week';
+      paneWeek.className = 'view-pane';
+
+      paneToday = document.createElement('div');
+      paneToday.id = 'pane-today';
+      paneToday.className = 'view-pane';
+      paneToday.hidden = true;
+
+      paneTown = document.createElement('div');
+      paneTown.id = 'pane-town';
+      paneTown.className = 'view-pane';
+      paneTown.hidden = true;
+
+      dom.mainContent.appendChild(paneWeek);
+      dom.mainContent.appendChild(paneToday);
+      dom.mainContent.appendChild(paneTown);
+    }
+    initEditorStars();
+
     // 系统状态栏明暗联动
     if (TT.native && typeof TT.native.syncStatusBar === 'function' && typeof window.matchMedia === 'function') {
       var darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -5080,32 +5982,20 @@
         });
       }
       initReducedMotionWatcher();
-      walkerCtrl = TT.walker.createController();
-      updateBadgeMenuLabel();
       updateHeaderItemsBadge();
       updateRemindersMenuLabel();
       syncViewTabsUI(currentView);
 
       if (TT.timetable && typeof TT.timetable.initForm === 'function') {
-        var preFormBadges = [];
-        var origOpenCourseModal = openCourseModal;
-        openCourseModal = function (opts) {
-          preFormBadges = snapshotBadges();
-          origOpenCourseModal(opts);
-        };
         TT.timetable.initForm({
           onChanged: function (message) {
-            updateBadgeMenuLabel();
             syncNativeRemindersQuietly();
             renderApp({ snapWalker: false });
             if (message) showToast(message);
-            if (preFormBadges.length > 0) {
-              checkAndCelebrateBadges(preFormBadges, 1400);
-              preFormBadges = [];
-            }
+            checkAndCelebrateBadges(1400);
           },
           onClose: function () {
-            popOpenModal(document.getElementById('course-modal'));
+            popOpenModal(dom.courseModal);
             restoreFocusIfNoModal();
           },
           openConfirm: openConfirm
@@ -5114,13 +6004,29 @@
 
       bindGlobalEvents();
       renderApp({ snapWalker: true });
-      syncNativeRemindersQuietly();
+
+      // 首帧同步渲染完成后立即关闭启动屏（避免依赖可能被 Android 12+ OnPreDrawListener 阻塞的 rAF）
+      if (TT.native && typeof TT.native.hideSplash === 'function') {
+        window.setTimeout(function () {
+          TT.native.hideSplash();
+        }, 0);
+      }
+
+      // 首屏绘制后再延迟 1s 预热勋章基线并静默同步本地提醒，不阻塞冷启动
+      window.setTimeout(function () {
+        if (!document.hidden && isAppForeground) {
+          ensureBadgeBaseline();
+          syncNativeRemindersQuietly();
+        }
+      }, 1000);
 
       if (TT.native && typeof TT.native.registerNotificationTap === 'function') {
         TT.native.registerNotificationTap(function (extra) {
           if (!extra || !extra.kind) return;
-          if (extra.termId && TT.store && typeof TT.store.getActiveTerm === 'function') {
-            var curT = TT.store.getActiveTerm();
+          if (extra.termId && TT.store) {
+            var curT = TT.store.getActiveTermMeta
+              ? TT.store.getActiveTermMeta()
+              : (typeof TT.store.getActiveTerm === 'function' ? TT.store.getActiveTerm() : null);
             if (curT && curT.id !== extra.termId && typeof TT.store.switchTerm === 'function') {
               TT.store.switchTerm(extra.termId);
               viewingWeek = null;
@@ -5146,35 +6052,19 @@
       }
 
       // 每日首次打开若有记录则展示昨日小结（已永久移除首次新手引导）
-      if (TT.campus && TT.campus.shouldShowDailySummary(TT.store.getStateSnapshot(), getEffectiveNow())) {
+      if (TT.campus && TT.campus.shouldShowDailySummary(getDisplayedState(), getEffectiveNow())) {
         openSummaryModal();
       }
 
-      if (studyIntervalId) window.clearInterval(studyIntervalId);
-      studyIntervalId = window.setInterval(function () {
+      // 仅在存在进行中自习且位于可见自习界面时按需启动 1s 计时器
+      if (hasActiveStudy()) {
         refreshStudyUI();
-      }, 1000);
+      } else {
+        syncStudyTimer();
+      }
 
-      if (statusIntervalId) window.clearInterval(statusIntervalId);
       lastTickDateKey = TT.growth ? TT.growth.formatDateKey(getEffectiveNow()) : '';
-      statusIntervalId = window.setInterval(function () {
-        if (!document.hidden) {
-          var nowTick = getEffectiveNow();
-          var curDateKey = TT.growth ? TT.growth.formatDateKey(nowTick) : '';
-          var dateChanged = Boolean(lastTickDateKey && curDateKey && curDateKey !== lastTickDateKey);
-          lastTickDateKey = curDateKey;
-
-          if (currentView === 'town') {
-            refreshTimeStatus({ snap: false });
-          } else if (currentView === 'today' && !getTopOpenModal()) {
-            renderApp({ snapWalker: false });
-          } else if (currentView === 'week' && dateChanged && !getTopOpenModal()) {
-            viewingWeek = null;
-            renderApp({ snapWalker: false });
-          }
-          syncNativeItemReminders(false);
-        }
-      }, 30000);
+      startStatusTimer();
     }
 
     if (TT.native && typeof TT.native.restoreBackupIfMissing === 'function') {

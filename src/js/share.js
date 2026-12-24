@@ -120,10 +120,20 @@
   ];
 
   // ==================== UTF-8 安全 Base64URL 编解码 ====================
+  var SHARED_TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  var SHARED_UTF8_FATAL_DECODER = null;
+  if (typeof TextDecoder !== 'undefined') {
+    try {
+      SHARED_UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+    } catch (e) {
+      SHARED_UTF8_FATAL_DECODER = null;
+    }
+  }
+
   function encodeBase64Url(str) {
     var bytes;
-    if (typeof TextEncoder !== 'undefined') {
-      bytes = new TextEncoder().encode(str);
+    if (SHARED_TEXT_ENCODER) {
+      bytes = SHARED_TEXT_ENCODER.encode(str);
     } else {
       var utf8 = unescape(encodeURIComponent(str));
       bytes = new Uint8Array(utf8.length);
@@ -156,8 +166,8 @@
     } else {
       bytes = new Uint8Array(Buffer.from(clean, 'base64'));
     }
-    if (typeof TextDecoder !== 'undefined') {
-      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (SHARED_UTF8_FATAL_DECODER) {
+      return SHARED_UTF8_FATAL_DECODER.decode(bytes);
     }
     var raw = '';
     for (var j = 0; j < bytes.length; j++) {
@@ -170,7 +180,18 @@
   function computePosterStats(state, now, overrideGrowthMap, overrideWeather, overrideStudyMin) {
     var courses = (state && state.courses) || [];
     var growthMap = overrideGrowthMap || (TT.growth ? TT.growth.getAllBuildingGrowth(state, now) : {});
-    var weather = overrideWeather || (TT.growth ? TT.growth.getWeeklyWeather(now, state) : WEATHER_META.sunny);
+    var rawWeather = overrideWeather || (TT.growth ? TT.growth.getWeeklyWeather(now, state) : WEATHER_META.sunny);
+    var wFallback = (rawWeather && rawWeather.type && Object.prototype.hasOwnProperty.call(WEATHER_META, rawWeather.type))
+      ? WEATHER_META[rawWeather.type]
+      : WEATHER_META.sunny;
+    var weather = {
+      type: (rawWeather && rawWeather.type) || wFallback.type,
+      label: (rawWeather && rawWeather.label) || wFallback.label,
+      icon: (rawWeather && rawWeather.icon) || wFallback.icon,
+      rate: rawWeather && rawWeather.rate !== undefined ? rawWeather.rate : null,
+      attended: (rawWeather && rawWeather.attended) || 0,
+      totalEnded: (rawWeather && rawWeather.totalEnded) || 0
+    };
 
     var studyMinutes = 0;
     if (typeof overrideStudyMin === 'number') {
@@ -591,6 +612,16 @@
     return str.slice(0, 1) + '…';
   }
 
+  // 复用单一模块级离屏画布供海报内嵌小镇渲染，避免每次切换主题重新分配 960×720 表面
+  var sharedTownOffCanvas = null;
+
+  function getSharedTownOffCanvas() {
+    if (!sharedTownOffCanvas) {
+      sharedTownOffCanvas = document.createElement('canvas');
+    }
+    return sharedTownOffCanvas;
+  }
+
   function renderPoster(canvas, state, options) {
     if (!canvas || !canvas.getContext) return;
     var opts = options || {};
@@ -600,11 +631,20 @@
       : POSTER_THEMES.day;
     var now = opts.now || new Date();
     var fontFamily = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+    var rawScale = typeof opts.previewScale === 'number' && isFinite(opts.previewScale) ? opts.previewScale : 1;
+    var scale = Math.max(0.25, Math.min(2, rawScale));
+    var outW = Math.round(POSTER_W * scale);
+    var outH = Math.round(POSTER_H * scale);
 
-    canvas.width = POSTER_W;
-    canvas.height = POSTER_H;
+    if (canvas.width !== outW || canvas.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
+    }
     var ctx = canvas.getContext('2d');
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (scale !== 1) {
+      ctx.scale(scale, scale);
+    }
 
     // 1. 背景底色与复古海报边框
     ctx.fillStyle = theme.bg;
@@ -637,7 +677,9 @@
     ctx.fillStyle = theme.ink;
     ctx.fillText(fitText(ctx, titleText, 920), POSTER_W / 2, 162);
 
-    var buildingCount = TT.town ? TT.town.computeLayout((state && state.courses) || []).length : 0;
+    var buildingCount = TT.town
+      ? (TT.town.getCachedLayout ? TT.town.getCachedLayout((state && state.courses) || []) : TT.town.computeLayout((state && state.courses) || [])).length
+      : 0;
     var decoCount = (state && state.decorations && state.decorations.length) || 0;
     var subText =
       stats.weather.icon + ' 本周' + stats.weather.label +
@@ -647,13 +689,14 @@
     ctx.fillStyle = theme.muted;
     ctx.fillText(fitText(ctx, subText, 940), POSTER_W / 2, 224);
 
-    // 3. 复用 TT.town.render 绘制 960×720 高清小镇全景
-    var townOff = document.createElement('canvas');
+    // 3. 复用 TT.town.render 绘制 960×720 高清小镇全景（显式标记 posterMode: true 避免污染交互缓存）
+    var townOff = getSharedTownOffCanvas();
     var demoWalker = { x: 160, y: 168, facing: 1, moving: false, frame: 0, animPhase: 0, mode: 'free', badge: null };
     TT.town.render(townOff, state, {
       width: 960,
       height: 720,
       dpr: 1,
+      posterMode: true,
       dayPhase: theme.dayPhase,
       weather: stats.weather,
       growthMap: stats.growthMap,
@@ -674,7 +717,7 @@
     ctx.save();
     drawRoundRect(ctx, frameX, frameY, frameW, frameH, 24);
     ctx.clip();
-    ctx.imageSmoothingEnabled = false;
+    ctx.imageSmoothingEnabled = scale < 1;
     ctx.drawImage(townOff, frameX, frameY, frameW, frameH);
     ctx.restore();
 
@@ -744,11 +787,107 @@
     ctx.fillText('把一周课表变成会长大的像素小镇', POSTER_W - 64, 1362);
   }
 
-  function downloadPoster(canvas, nickname) {
-    if (!canvas) return false;
-    var safeName = String(nickname || '我的').replace(/[\\/:*?"<>|\s]+/g, '').slice(0, 8) || '我的';
+  function dataUrlToBlob(dataUrl) {
+    var parts = String(dataUrl || '').split(',');
+    if (parts.length < 2 || typeof atob !== 'function' || typeof Blob === 'undefined') return null;
+    var mimeM = parts[0].match(/:([^;]+);/);
+    var mime = mimeM ? mimeM[1] : 'image/png';
+    var binary = atob(parts[1]);
+    var len = binary.length;
+    var bytes = new Uint8Array(len);
+    for (var i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
+  function canvasToBlob(canvas, mimeType) {
+    var type = mimeType || 'image/png';
+    if (!canvas) {
+      return Promise.reject(new Error('invalid_canvas'));
+    }
+    if (typeof canvas.toBlob === 'function') {
+      return new Promise(function (resolve, reject) {
+        try {
+          canvas.toBlob(function (blob) {
+            if (blob) {
+              resolve(blob);
+              return;
+            }
+            try {
+              if (typeof canvas.toDataURL === 'function') {
+                var fb = dataUrlToBlob(canvas.toDataURL(type));
+                if (fb) {
+                  resolve(fb);
+                  return;
+                }
+              }
+            } catch (e) {}
+            reject(new Error('blob_failed'));
+          }, type);
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+    return new Promise(function (resolve, reject) {
+      try {
+        if (typeof canvas.toDataURL === 'function') {
+          var blob = dataUrlToBlob(canvas.toDataURL(type));
+          if (blob) {
+            resolve(blob);
+            return;
+          }
+        }
+        reject(new Error('unsupported'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    var url = URL.createObjectURL(blob);
     var link = document.createElement('a');
-    link.download = '课表小镇-' + safeName + '.png';
+    link.download = filename;
+    link.href = url;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(function () {
+      try { URL.revokeObjectURL(url); } catch (e) {}
+    }, 1000);
+  }
+
+  function downloadPoster(canvas, nickname, preencodedBlob) {
+    if (!canvas && !preencodedBlob) return false;
+    var safeName = String(nickname || '我的').replace(/[\\/:*?"<>|\s]+/g, '').slice(0, 8) || '我的';
+    var filename = '课表小镇-' + safeName + '.png';
+
+    if (preencodedBlob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      triggerBlobDownload(preencodedBlob, filename);
+      return true;
+    }
+
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && canvas && typeof canvas.toBlob === 'function') {
+      canvasToBlob(canvas, 'image/png').then(function (blob) {
+        triggerBlobDownload(blob, filename);
+      }).catch(function () {
+        if (canvas && typeof canvas.toDataURL === 'function') {
+          var fallbackLink = document.createElement('a');
+          fallbackLink.download = filename;
+          fallbackLink.href = canvas.toDataURL('image/png');
+          document.body.appendChild(fallbackLink);
+          fallbackLink.click();
+          document.body.removeChild(fallbackLink);
+        }
+      });
+      return true;
+    }
+
+    if (!canvas || typeof canvas.toDataURL !== 'function') return false;
+    var link = document.createElement('a');
+    link.download = filename;
     link.href = canvas.toDataURL('image/png');
     document.body.appendChild(link);
     link.click();
@@ -765,19 +904,14 @@
     );
   }
 
-  function copyPosterToClipboard(canvas) {
-    if (!canCopyPosterImage() || !canvas || !canvas.toBlob) {
+  function copyPosterToClipboard(canvas, preencodedBlob) {
+    if (!canCopyPosterImage() || (!canvas && !preencodedBlob)) {
       return Promise.reject(new Error('unsupported'));
     }
-    return new Promise(function (resolve, reject) {
-      canvas.toBlob(function (blob) {
-        if (!blob) {
-          reject(new Error('blob_failed'));
-          return;
-        }
-        var item = new window.ClipboardItem({ 'image/png': blob });
-        navigator.clipboard.write([item]).then(resolve, reject);
-      }, 'image/png');
+    var blobPromise = preencodedBlob ? Promise.resolve(preencodedBlob) : canvasToBlob(canvas, 'image/png');
+    return blobPromise.then(function (blob) {
+      var item = new window.ClipboardItem({ 'image/png': blob });
+      return navigator.clipboard.write([item]);
     });
   }
 
@@ -791,6 +925,7 @@
     getDemoTowns: getDemoTowns,
     buildDemoTownHash: buildDemoTownHash,
     renderPoster: renderPoster,
+    canvasToBlob: canvasToBlob,
     downloadPoster: downloadPoster,
     canCopyPosterImage: canCopyPosterImage,
     copyPosterToClipboard: copyPosterToClipboard

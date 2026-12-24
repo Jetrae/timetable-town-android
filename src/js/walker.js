@@ -115,7 +115,36 @@
     return TT.store.isCourseActiveInWeek(course, weekInfo.rawWeek);
   }
 
-  // 纯函数：根据时间与课表状态计算小人当前状态
+  function buildPeriodMinutes(periods) {
+    var starts = new Array(periods.length);
+    var ends = new Array(periods.length);
+    for (var i = 0; i < periods.length; i++) {
+      starts[i] = periods[i] ? parseTimeToMinutes(periods[i].start) : null;
+      ends[i] = periods[i] ? parseTimeToMinutes(periods[i].end) : null;
+    }
+    return { starts: starts, ends: ends };
+  }
+
+  function getCourseMinutesFast(course, periodMins) {
+    if (!course) return null;
+    if (course.customStart && course.customEnd) {
+      var cs = parseTimeToMinutes(course.customStart);
+      var ce = parseTimeToMinutes(course.customEnd);
+      if (cs !== null && ce !== null && ce > cs) {
+        return { startMin: cs, endMin: ce };
+      }
+    }
+    if (!periodMins || periodMins.starts.length === 0) return null;
+    var sp = course.startPeriod - 1;
+    var ep = course.endPeriod - 1;
+    if (sp < 0 || ep < 0 || sp >= periodMins.starts.length || ep >= periodMins.ends.length) return null;
+    var startMin = periodMins.starts[sp];
+    var endMin = periodMins.ends[ep];
+    if (startMin === null || endMin === null || endMin <= startMin) return null;
+    return { startMin: startMin, endMin: endMin };
+  }
+
+  // 纯函数：根据时间与课表状态计算小人当前状态（单次计算 todayMeta + 整数推导未来周次）
   function getStatus(now, state) {
     var date = toValidDate(now);
     var todayDay = getDayIndex(date);
@@ -124,18 +153,25 @@
     var courses = state && Array.isArray(state.courses) ? state.courses : [];
     var semester = state && state.semester ? state.semester : null;
 
+    var hasWeekMeta = Boolean(TT.store && typeof TT.store.getSemesterWeekMeta === 'function');
+    var todayMeta = hasWeekMeta ? TT.store.getSemesterWeekMeta(date, semester) : null;
+    var periodMins = buildPeriodMinutes(periods);
+
     var inClassMatch = null;
     var nearestUpcoming = null;
 
     for (var i = 0; i < courses.length; i++) {
       var c = courses[i];
       if (!c || !(c.day >= 1 && c.day <= 7)) continue;
-      var range = getCourseMinutes(c, periods);
+      var range = getCourseMinutesFast(c, periodMins);
       if (!range) continue;
 
       // 检查今天该课程是否在当前周有效且正在上课
-      if (c.day === todayDay && nowMin >= range.startMin && nowMin < range.endMin && isCourseActiveOnDate(c, date, semester)) {
-        if (!inClassMatch || range.startMin < inClassMatch.startMin) {
+      if (c.day === todayDay && nowMin >= range.startMin && nowMin < range.endMin) {
+        var activeToday = hasWeekMeta
+          ? (todayMeta.inRange && TT.store.isCourseActiveInWeek(c, todayMeta.rawWeek))
+          : isCourseActiveOnDate(c, date, semester);
+        if (activeToday && (!inClassMatch || range.startMin < inClassMatch.startMin)) {
           inClassMatch = {
             course: c,
             startMin: range.startMin,
@@ -144,7 +180,7 @@
         }
       }
 
-      // 计算距离下一次开课的分钟数（兼顾单双周与未来多周开课，最多向后扫描整个学期 30 周）
+      // 计算距离下一次开课的分钟数（单次 todayMeta + 整数周次推导，兼顾单双周与未来多周开课，最多向后扫描 30 周）
       var dayOffset = (c.day - todayDay + 7) % 7;
       var deltaMin = dayOffset * 1440 + range.startMin - nowMin;
       if (deltaMin <= 0) {
@@ -153,21 +189,33 @@
       }
 
       var foundActive = false;
-      for (var wStep = 0; wStep <= 30; wStep++) {
-        var candDate = new Date(date.getFullYear(), date.getMonth(), date.getDate() + dayOffset, 0, 0, 0, 0);
-        if (TT.store && typeof TT.store.getSemesterWeekMeta === 'function') {
-          var candMeta = TT.store.getSemesterWeekMeta(candDate, semester);
-          if (candMeta.rawWeek > candMeta.totalWeeks) break;
-          if (candMeta.inRange && TT.store.isCourseActiveInWeek(c, candMeta.rawWeek)) {
+      if (hasWeekMeta) {
+        var totalWeeks = todayMeta.totalWeeks;
+        var cEndWeek = c.endWeek || 20;
+        var maxWeek = cEndWeek < totalWeeks ? cEndWeek : totalWeeks;
+        var candWeek = todayMeta.rawWeek + Math.floor((todayDay - 1 + dayOffset) / 7);
+        for (var wStep = 0; wStep <= 30; wStep++) {
+          if (candWeek > maxWeek) break;
+          if (nearestUpcoming && deltaMin >= nearestUpcoming.deltaMin) break;
+          if (candWeek >= 1 && TT.store.isCourseActiveInWeek(c, candWeek)) {
             foundActive = true;
             break;
           }
-        } else if (isCourseActiveOnDate(c, candDate, semester)) {
-          foundActive = true;
-          break;
+          candWeek += 1;
+          dayOffset += 7;
+          deltaMin += 7 * 1440;
         }
-        dayOffset += 7;
-        deltaMin += 7 * 1440;
+      } else {
+        for (var wStepFallback = 0; wStepFallback <= 30; wStepFallback++) {
+          if (nearestUpcoming && deltaMin >= nearestUpcoming.deltaMin) break;
+          var candDate = new Date(date.getFullYear(), date.getMonth(), date.getDate() + dayOffset, 0, 0, 0, 0);
+          if (isCourseActiveOnDate(c, candDate, semester)) {
+            foundActive = true;
+            break;
+          }
+          dayOffset += 7;
+          deltaMin += 7 * 1440;
+        }
       }
       if (!foundActive) continue;
 

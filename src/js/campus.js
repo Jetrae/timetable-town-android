@@ -175,41 +175,44 @@
     };
   }
 
-  // 结束专注并按实际专注时长结算金币（达到金币上限时不再增加）
+  // 结束专注并按实际专注时长结算金币（批处理单次落盘；达到金币上限时不再增加）
   function finishStudy(nowDate, nowMs) {
     var active = TT.store.getActiveStudy();
     if (!active) {
       return { ok: false, recorded: false, minutes: 0, coinsEarned: 0, capped: false };
     }
     var metrics = computeLiveStudyMetrics(active, nowMs);
-    TT.store.setActiveStudy(null);
+    var run = function () {
+      TT.store.setActiveStudy(null);
 
-    if (metrics.focusMinutes < 1) {
+      if (metrics.focusMinutes < 1) {
+        return {
+          ok: true,
+          recorded: false,
+          minutes: 0,
+          coinsEarned: 0,
+          capped: metrics.atCoinCap,
+          focusMs: metrics.focusMs,
+          breakMs: metrics.breakMs
+        };
+      }
+
+      var dateKey = formatDateKey(nowDate || new Date());
+      var coinRes = TT.store.addCoinsDetailed(metrics.rawCoins);
+      TT.store.addStudySession(dateKey, metrics.focusMinutes, coinRes.added);
       return {
         ok: true,
-        recorded: false,
-        minutes: 0,
-        coinsEarned: 0,
-        capped: metrics.atCoinCap,
+        recorded: true,
+        minutes: metrics.focusMinutes,
+        coinsEarned: coinRes.added,
+        rawCoins: metrics.rawCoins,
+        capped: coinRes.capped,
+        totalCoins: coinRes.coins,
         focusMs: metrics.focusMs,
         breakMs: metrics.breakMs
       };
-    }
-
-    var dateKey = formatDateKey(nowDate || new Date());
-    var coinRes = TT.store.addCoinsDetailed(metrics.rawCoins);
-    TT.store.addStudySession(dateKey, metrics.focusMinutes, coinRes.added);
-    return {
-      ok: true,
-      recorded: true,
-      minutes: metrics.focusMinutes,
-      coinsEarned: coinRes.added,
-      rawCoins: metrics.rawCoins,
-      capped: coinRes.capped,
-      totalCoins: coinRes.coins,
-      focusMs: metrics.focusMs,
-      breakMs: metrics.breakMs
     };
+    return typeof TT.store.batch === 'function' ? TT.store.batch(run) : run();
   }
 
   function getStudyStats(state, nowDate) {
@@ -256,9 +259,12 @@
       }
     }
 
-    // 避开已有课程建筑
-    if (TT.town && typeof TT.town.computeLayout === 'function') {
-      var buildings = TT.town.computeLayout((state && state.courses) || []);
+    // 避开已有课程建筑（优先复用布局缓存）
+    if (TT.town && (typeof TT.town.getCachedLayout === 'function' || typeof TT.town.computeLayout === 'function')) {
+      var courses = (state && state.courses) || [];
+      var buildings = typeof TT.town.getCachedLayout === 'function'
+        ? TT.town.getCachedLayout(courses)
+        : TT.town.computeLayout(courses);
       for (var b = 0; b < buildings.length; b++) {
         var bBox = buildings[b].hitBox;
         if (rectContains(bBox, lx, ly, -2)) {
@@ -285,23 +291,28 @@
     if (TT.store.getCoins() < item.price) {
       return { ok: false, reason: '金币不足，去图书馆专注自习赚金币吧' };
     }
-    var check = canPlaceAt(lx, ly, TT.store.getStateSnapshot(), null);
+    var curState = typeof TT.store.getStateRef === 'function' ? TT.store.getStateRef() : TT.store.getStateSnapshot();
+    var check = canPlaceAt(lx, ly, curState, null);
     if (!check.ok) return check;
 
-    if (!TT.store.spendCoins(item.price)) {
-      return { ok: false, reason: '金币不足' };
-    }
-    var deco = TT.store.addDecoration(item.type, lx, ly);
-    return {
-      ok: true,
-      deco: deco,
-      item: item,
-      coins: TT.store.getCoins()
+    var run = function () {
+      if (!TT.store.spendCoins(item.price)) {
+        return { ok: false, reason: '金币不足' };
+      }
+      var deco = TT.store.addDecoration(item.type, lx, ly);
+      return {
+        ok: true,
+        deco: deco,
+        item: item,
+        coins: TT.store.getCoins()
+      };
     };
+    return typeof TT.store.batch === 'function' ? TT.store.batch(run) : run();
   }
 
   function movePlacedDecoration(id, lx, ly) {
-    var check = canPlaceAt(lx, ly, TT.store.getStateSnapshot(), id);
+    var curState = typeof TT.store.getStateRef === 'function' ? TT.store.getStateRef() : TT.store.getStateSnapshot();
+    var check = canPlaceAt(lx, ly, curState, id);
     if (!check.ok) return check;
     var updated = TT.store.moveDecoration(id, lx, ly);
     if (!updated) return { ok: false, reason: '未找到该装饰' };
@@ -309,28 +320,34 @@
   }
 
   function recycleDecoration(id) {
-    var removed = TT.store.removeDecoration(id);
-    if (!removed) return { ok: false, reason: '未找到该装饰' };
-    var item = getCatalogItem(removed.type);
-    var refund = item ? item.price : 0;
-    var actualRefunded = 0;
-    var capped = false;
-    if (refund > 0) {
-      var coinRes = TT.store.addCoinsDetailed(refund);
-      actualRefunded = coinRes.added;
-      capped = coinRes.capped;
-    }
-    return {
-      ok: true,
-      item: item,
-      refunded: actualRefunded,
-      requestedRefund: refund,
-      capped: capped,
-      coins: TT.store.getCoins()
+    var run = function () {
+      var removed = TT.store.removeDecoration(id);
+      if (!removed) return { ok: false, reason: '未找到该装饰' };
+      var item = getCatalogItem(removed.type);
+      var refund = item ? item.price : 0;
+      var actualRefunded = 0;
+      var capped = false;
+      if (refund > 0) {
+        var coinRes = TT.store.addCoinsDetailed(refund);
+        actualRefunded = coinRes.added;
+        capped = coinRes.capped;
+      }
+      return {
+        ok: true,
+        item: item,
+        refunded: actualRefunded,
+        requestedRefund: refund,
+        capped: capped,
+        coins: TT.store.getCoins()
+      };
     };
+    return typeof TT.store.batch === 'function' ? TT.store.batch(run) : run();
   }
 
   // ==================== 食堂「今天吃什么」转盘绘制与中奖计算 ====================
+  var wheelDiscCanvas = null;
+  var wheelDiscCacheKey = '';
+
   function pickWheelIndex(options, angleRad) {
     var list = Array.isArray(options) ? options : [];
     if (list.length === 0) return -1;
@@ -338,6 +355,65 @@
     var step = twoPi / list.length;
     var rel = ((-Math.PI / 2 - angleRad) % twoPi + twoPi) % twoPi;
     return Math.floor(rel / step) % list.length;
+  }
+
+  function getCachedWheelDisc(list, dpr, size, radius) {
+    var cacheKey = list.join('|') + '@' + dpr + '@' + size;
+    var discCssHalf = radius + 6;
+    var discCssSize = discCssHalf * 2;
+    var discPxSize = Math.round(discCssSize * dpr);
+
+    if (wheelDiscCanvas && wheelDiscCacheKey === cacheKey && wheelDiscCanvas.width === discPxSize && wheelDiscCanvas.height === discPxSize) {
+      return wheelDiscCanvas;
+    }
+    if (!wheelDiscCanvas) {
+      wheelDiscCanvas = document.createElement('canvas');
+    }
+    if (wheelDiscCanvas.width !== discPxSize || wheelDiscCanvas.height !== discPxSize) {
+      wheelDiscCanvas.width = discPxSize;
+      wheelDiscCanvas.height = discPxSize;
+    }
+
+    var dctx = wheelDiscCanvas.getContext('2d');
+    dctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    dctx.clearRect(0, 0, discCssSize, discCssSize);
+
+    var step = (Math.PI * 2) / list.length;
+
+    // 外圈深棕描边
+    dctx.beginPath();
+    dctx.arc(discCssHalf, discCssHalf, radius + 4, 0, Math.PI * 2);
+    dctx.fillStyle = '#3d2c2e';
+    dctx.fill();
+
+    // 预渲染各美食扇区及旋转文字（仅在选项/dpr/尺寸变化时执行一次）
+    for (var i = 0; i < list.length; i++) {
+      var start = i * step;
+      var end = start + step;
+      dctx.beginPath();
+      dctx.moveTo(discCssHalf, discCssHalf);
+      dctx.arc(discCssHalf, discCssHalf, radius, start, end);
+      dctx.closePath();
+      dctx.fillStyle = WHEEL_COLORS[i % WHEEL_COLORS.length];
+      dctx.fill();
+      dctx.strokeStyle = '#fffdf7';
+      dctx.lineWidth = 2;
+      dctx.stroke();
+
+      dctx.save();
+      dctx.translate(discCssHalf, discCssHalf);
+      dctx.rotate(start + step / 2);
+      dctx.textAlign = 'right';
+      dctx.textBaseline = 'middle';
+      dctx.fillStyle = '#3d2c2e';
+      dctx.font = '700 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+      var label = list[i].length > 6 ? list[i].slice(0, 5) + '…' : list[i];
+      dctx.fillText(label, radius - 10, 0);
+      dctx.restore();
+    }
+
+    wheelDiscCacheKey = cacheKey;
+    return wheelDiscCanvas;
   }
 
   function drawCanteenWheel(canvas, options, angleRad) {
@@ -358,42 +434,18 @@
     var cx = cssSize / 2;
     var cy = cssSize / 2 + 4;
     var radius = 104;
-    var step = (Math.PI * 2) / list.length;
+    var discCssHalf = radius + 6;
+    var discCssSize = discCssHalf * 2;
+    var discCanvas = getCachedWheelDisc(list, dpr, size, radius);
 
-    // 外圈深棕描边
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius + 4, 0, Math.PI * 2);
-    ctx.fillStyle = '#3d2c2e';
-    ctx.fill();
+    // 旋转合成预渲染转盘圆盘
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angleRad || 0);
+    ctx.drawImage(discCanvas, -discCssHalf, -discCssHalf, discCssSize, discCssSize);
+    ctx.restore();
 
-    // 绘制各美食扇区
-    for (var i = 0; i < list.length; i++) {
-      var start = angleRad + i * step;
-      var end = start + step;
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.arc(cx, cy, radius, start, end);
-      ctx.closePath();
-      ctx.fillStyle = WHEEL_COLORS[i % WHEEL_COLORS.length];
-      ctx.fill();
-      ctx.strokeStyle = '#fffdf7';
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      // 扇区文字
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(start + step / 2);
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#3d2c2e';
-      ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
-      var label = list[i].length > 6 ? list[i].slice(0, 5) + '…' : list[i];
-      ctx.fillText(label, radius - 10, 0);
-      ctx.restore();
-    }
-
-    // 转盘中心圆扣
+    // 转盘中心圆扣（保持文字始终正立）
     ctx.beginPath();
     ctx.arc(cx, cy, 18, 0, Math.PI * 2);
     ctx.fillStyle = '#fffdf7';
@@ -476,7 +528,8 @@
     if (!rec) {
       return { ok: false, reason: '记录校园跑失败，请重试' };
     }
-    var stats = getSemesterRunStats(TT.store.getStateSnapshot());
+    var curState = typeof TT.store.getStateRef === 'function' ? TT.store.getStateRef() : TT.store.getStateSnapshot();
+    var stats = getSemesterRunStats(curState);
     return { ok: true, record: rec, stats: stats };
   }
 

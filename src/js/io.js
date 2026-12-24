@@ -17,6 +17,44 @@
     '十一': 11, '十二': 12
   };
 
+  var MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024; // 25MB 单文件安全上限
+  var MAX_INFLATE_BYTES = 20 * 1024 * 1024; // 20MB 单流解压安全上限
+  var MAX_GRID_ROWS = 500;
+  var MAX_GRID_COL = 64;
+  var MAX_ROW_SPAN = 40;
+  var MAX_COL_SPAN = 30;
+
+  var PDF_BINARY_STREAM_RE = /\/Subtype\s*\/Image\b|\/Length1\b|\/Subtype\s*\/(?:Type1C|CIDFontType0C|OpenType)\b|\/(?:DCT|JPX|JBIG2|CCITTFax)Decode\b/;
+
+  var WEEK_ITEM_PATTERN = '(?:第\\s*)?\\d{1,2}(?:\\s*[-~–—到至]\\s*\\d{1,2})?(?:\\s*周)?(?:\\s*[\\(（\\[]?[单双]周?[\\)）\\]]?)?';
+  var WEEK_BLOCK_RE = new RegExp(WEEK_ITEM_PATTERN + '(?:\\s*[,，、;；]\\s*' + WEEK_ITEM_PATTERN + ')*', 'g');
+
+  // 单例编解码器缓存，避免导入解析热路径重复实例化 TextEncoder / TextDecoder
+  var SHARED_TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  var SHARED_DECODERS = Object.create(null);
+
+  function getSharedDecoder(encoding, fatal) {
+    if (typeof TextDecoder === 'undefined') return null;
+    var key = encoding + (fatal ? ':fatal' : ':loose');
+    if (Object.prototype.hasOwnProperty.call(SHARED_DECODERS, key)) {
+      return SHARED_DECODERS[key];
+    }
+    var dec = null;
+    try {
+      dec = fatal ? new TextDecoder(encoding, { fatal: true }) : new TextDecoder(encoding);
+    } catch (e) {
+      dec = null;
+    }
+    SHARED_DECODERS[key] = dec;
+    return dec;
+  }
+
+  function yieldToMainThread() {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, 0);
+    });
+  }
+
   function pad2(n) {
     return n < 10 ? '0' + n : String(n);
   }
@@ -24,8 +62,8 @@
   // ==================== UTF-8 Base64URL 编解码 ====================
   function encodeBase64Url(str) {
     var bytes;
-    if (typeof TextEncoder !== 'undefined') {
-      bytes = new TextEncoder().encode(str);
+    if (SHARED_TEXT_ENCODER) {
+      bytes = SHARED_TEXT_ENCODER.encode(str);
     } else {
       var utf8 = unescape(encodeURIComponent(str));
       bytes = new Uint8Array(utf8.length);
@@ -48,17 +86,19 @@
     } else {
       bytes = new Uint8Array(Buffer.from(clean, 'base64'));
     }
-    if (typeof TextDecoder !== 'undefined') {
-      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    var utf8Fatal = getSharedDecoder('utf-8', true);
+    if (utf8Fatal) {
+      return utf8Fatal.decode(bytes);
     }
     var raw = '';
     for (var j = 0; j < bytes.length; j++) raw += String.fromCharCode(bytes[j]);
     return decodeURIComponent(escape(raw));
   }
 
-  // ==================== 原生异步解压（DecompressionStream） ====================
-  function inflateBytes(bytes, format) {
+  // ==================== 原生异步解压（DecompressionStream，含 20MB 安全上限） ====================
+  function inflateBytes(bytes, format, maxBytes) {
     var fmt = format || 'deflate-raw';
+    var limit = typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : MAX_INFLATE_BYTES;
     if (typeof DecompressionStream !== 'undefined' && typeof ReadableStream !== 'undefined') {
       try {
         var ds = new DecompressionStream(fmt);
@@ -82,8 +122,12 @@
               }
               return out;
             }
-            chunks.push(res.value);
             total += res.value.length;
+            if (total > limit) {
+              try { reader.cancel(); } catch (e) {}
+              return Promise.reject(new Error('压缩内容解压体积超过 20MB 安全上限，已中止解析以保护设备内存'));
+            }
+            chunks.push(res.value);
             return pump();
           });
         }
@@ -97,8 +141,9 @@
 
   // ==================== 零依赖 ZIP 解析器（支持 .docx 与 .xlsx） ====================
   function decodeBytesUtf8(bytes) {
-    if (typeof TextDecoder !== 'undefined') {
-      return new TextDecoder('utf-8').decode(bytes);
+    var dec = getSharedDecoder('utf-8', false);
+    if (dec) {
+      return dec.decode(bytes);
     }
     var s = '';
     for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
@@ -113,30 +158,38 @@
     if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
       return decodeBytesUtf8(bytes.subarray(3));
     }
-    if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE && typeof TextDecoder !== 'undefined') {
-      try {
-        return new TextDecoder('utf-16le').decode(bytes.subarray(2));
-      } catch (e) {}
-    }
-    if (typeof TextDecoder !== 'undefined') {
-      try {
-        return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      } catch (e1) {
+    if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+      var u16le = getSharedDecoder('utf-16le', false);
+      if (u16le) {
         try {
-          return new TextDecoder('gbk').decode(bytes);
-        } catch (e2) {
+          return u16le.decode(bytes.subarray(2));
+        } catch (e) {}
+      }
+    }
+    var utf8Fatal = getSharedDecoder('utf-8', true);
+    if (utf8Fatal) {
+      try {
+        return utf8Fatal.decode(bytes);
+      } catch (e1) {
+        var gbkDec = getSharedDecoder('gbk', false);
+        if (gbkDec) {
           try {
-            return new TextDecoder('gb18030').decode(bytes);
-          } catch (e3) {
-            return new TextDecoder('utf-8').decode(bytes);
-          }
+            return gbkDec.decode(bytes);
+          } catch (e2) {}
         }
+        var gb18030Dec = getSharedDecoder('gb18030', false);
+        if (gb18030Dec) {
+          try {
+            return gb18030Dec.decode(bytes);
+          } catch (e3) {}
+        }
+        return decodeBytesUtf8(bytes);
       }
     }
     return decodeBytesUtf8(bytes);
   }
 
-  function readZipEntries(arrayBuffer) {
+  function readZipEntries(arrayBuffer, filterFn) {
     var bytes = arrayBuffer instanceof Uint8Array ? arrayBuffer : new Uint8Array(arrayBuffer);
     var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
@@ -181,10 +234,15 @@
       ptr += 46 + nameLen + extraLen + commentLen;
     }
 
+    var hasFilter = typeof filterFn === 'function';
     var resultMap = Object.create(null);
     var tasks = entriesMeta.map(function (meta) {
-      // 只解压我们需要的 XML 条目以提升速度并降低内存占用
-      if (!/\.xml$/i.test(meta.name)) return Promise.resolve();
+      // 按过滤函数仅解压实际读取的 XML 条目，降低内存占用与解压耗时
+      if (hasFilter) {
+        if (!filterFn(meta.name)) return Promise.resolve();
+      } else if (!/\.xml$/i.test(meta.name)) {
+        return Promise.resolve();
+      }
       var lo = meta.localOffset;
       if (lo + 30 > bytes.length || view.getUint32(lo, true) !== 0x04034b50) {
         return Promise.resolve();
@@ -196,6 +254,7 @@
       var rawSlice = bytes.subarray(dataStart, dataEnd);
 
       if (meta.method === 0) {
+        if (rawSlice.length > MAX_INFLATE_BYTES) return Promise.resolve();
         resultMap[meta.name] = decodeBytesUtf8(rawSlice);
         return Promise.resolve();
       }
@@ -511,9 +570,23 @@
     return { tables: tables, text: paragraphs.join('\n') };
   }
 
+  function isDocxTargetEntry(entryName) {
+    var norm = String(entryName || '').replace(/^\/+/, '').toLowerCase();
+    return norm === 'word/document.xml';
+  }
+
   function parseDocx(arrayBuffer) {
-    return readZipEntries(arrayBuffer).then(function (entries) {
+    return readZipEntries(arrayBuffer, isDocxTargetEntry).then(function (entries) {
       var docXml = entries['word/document.xml'];
+      if (!docXml) {
+        var entryKeys = Object.keys(entries);
+        for (var ek = 0; ek < entryKeys.length; ek++) {
+          if (isDocxTargetEntry(entryKeys[ek])) {
+            docXml = entries[entryKeys[ek]];
+            break;
+          }
+        }
+      }
       if (!docXml) {
         throw new Error('未能从该 Word 文档中读取正文内容，请确认是有效的 .docx 文件');
       }
@@ -665,12 +738,12 @@
     while ((mm = mergeRe.exec(sheetXml)) !== null) {
       var p1 = parseCellRef(mm[1]);
       var p2 = parseCellRef(mm[2]);
-      if (p1 && p2) {
+      if (p1 && p2 && p1.row <= MAX_GRID_ROWS && p1.col <= MAX_GRID_COL) {
         if (p2.row > p1.row) {
-          rowSpans[p1.row + ':' + p1.col] = p2.row - p1.row + 1;
+          rowSpans[p1.row + ':' + p1.col] = Math.min(MAX_ROW_SPAN, p2.row - p1.row + 1);
         }
         if (p2.col > p1.col) {
-          colSpans[p1.row + ':' + p1.col] = p2.col - p1.col + 1;
+          colSpans[p1.row + ':' + p1.col] = Math.min(MAX_COL_SPAN, p2.col - p1.col + 1);
         }
       }
     }
@@ -680,12 +753,12 @@
     var maxCol = -1;
 
     function putCell(rIdx, cIdx, text) {
-      if (rIdx < 0 || cIdx < 0) return;
+      if (rIdx < 0 || cIdx < 0 || rIdx > MAX_GRID_ROWS || cIdx > MAX_GRID_COL) return;
       if (!rowsMap[rIdx]) rowsMap[rIdx] = {};
       rowsMap[rIdx][cIdx] = {
         text: String(text || '').trim(),
-        rowSpan: rowSpans[rIdx + ':' + cIdx] || 1,
-        colSpan: colSpans[rIdx + ':' + cIdx] || 1
+        rowSpan: Math.min(MAX_ROW_SPAN, rowSpans[rIdx + ':' + cIdx] || 1),
+        colSpan: Math.min(MAX_COL_SPAN, colSpans[rIdx + ':' + cIdx] || 1)
       };
       if (rIdx > maxRow) maxRow = rIdx;
       if (cIdx > maxCol) maxCol = cIdx;
@@ -771,16 +844,23 @@
     }
 
     if (maxRow < 0 || maxCol < 0) return [];
-    var clampedMaxRow = Math.min(maxRow, 500);
+    var clampedMaxRow = Math.min(maxRow, MAX_GRID_ROWS);
+    var clampedMaxCol = Math.min(maxCol, MAX_GRID_COL);
     var firstNonEmpty = -1;
     var lastNonEmpty = -1;
+    var lastNonEmptyCol = -1;
     for (var rScan = 0; rScan <= clampedMaxRow; rScan++) {
       var rowHas = false;
       if (rowsMap[rScan]) {
-        for (var cScan = 0; cScan <= maxCol; cScan++) {
-          if (rowsMap[rScan][cScan] && rowsMap[rScan][cScan].text) {
+        for (var cScan = 0; cScan <= clampedMaxCol; cScan++) {
+          var scanCell = rowsMap[rScan][cScan];
+          if (scanCell && scanCell.text) {
             rowHas = true;
-            break;
+            if (cScan > lastNonEmptyCol) lastNonEmptyCol = cScan;
+            if (scanCell.colSpan > 1) {
+              var colEnd = Math.min(clampedMaxCol, cScan + scanCell.colSpan - 1);
+              if (colEnd > lastNonEmptyCol) lastNonEmptyCol = colEnd;
+            }
           }
         }
       }
@@ -789,11 +869,11 @@
         lastNonEmpty = rScan;
       }
     }
-    if (firstNonEmpty === -1) return [];
+    if (firstNonEmpty === -1 || lastNonEmptyCol < 0) return [];
     // 若末行包含纵向合并单元格，顺延保留被合并覆盖的空行以保持 rowSpan 对齐
     for (var rSpanScan = firstNonEmpty; rSpanScan <= lastNonEmpty; rSpanScan++) {
       if (!rowsMap[rSpanScan]) continue;
-      for (var cSpanScan = 0; cSpanScan <= maxCol; cSpanScan++) {
+      for (var cSpanScan = 0; cSpanScan <= lastNonEmptyCol; cSpanScan++) {
         var cellMeta = rowsMap[rSpanScan][cSpanScan];
         if (cellMeta && cellMeta.rowSpan > 1) {
           var spanEnd = Math.min(clampedMaxRow, rSpanScan + cellMeta.rowSpan - 1);
@@ -804,7 +884,7 @@
     var grid = [];
     for (var r = firstNonEmpty; r <= lastNonEmpty; r++) {
       var rowArr = [];
-      for (var c = 0; c <= maxCol; c++) {
+      for (var c = 0; c <= lastNonEmptyCol; c++) {
         var cell = rowsMap[r] && rowsMap[r][c] ? rowsMap[r][c] : { text: '', rowSpan: 1, colSpan: 1 };
         rowArr.push(cell);
       }
@@ -813,8 +893,19 @@
     return grid;
   }
 
+  function isXlsxTargetEntry(entryName) {
+    var norm = String(entryName || '').replace(/^\/+/, '').toLowerCase();
+    return (
+      norm === 'xl/sharedstrings.xml' ||
+      norm === 'xl/styles.xml' ||
+      norm === 'xl/workbook.xml' ||
+      norm === 'xl/_rels/workbook.xml.rels' ||
+      /^xl\/worksheets\/sheet\d+\.xml$/.test(norm)
+    );
+  }
+
   function parseXlsx(arrayBuffer) {
-    return readZipEntries(arrayBuffer).then(function (entries) {
+    return readZipEntries(arrayBuffer, isXlsxTargetEntry).then(function (entries) {
       var sharedStrings = extractSharedStrings(entries['xl/sharedStrings.xml'] || '');
       var timeStyles = extractXlsxTimeStyles(entries['xl/styles.xml'] || '');
       var sheetKeys = Object.keys(entries)
@@ -899,25 +990,27 @@
 
   function parseHtmlTableToGrid(html) {
     var grid = [];
-    var occupied = {};
+    var occupied = Object.create(null);
     var trRe = /<tr\b[\s\S]*?<\/tr>/gi;
     var trM;
     var rIdx = 0;
     while ((trM = trRe.exec(html)) !== null) {
+      if (rIdx >= MAX_GRID_ROWS) break;
       var row = [];
       var cIdx = 0;
       var cellRe = /<(?:td|th)\b([^>]*)>([\s\S]*?)<\/(?:td|th)>/gi;
       var cm;
       while ((cm = cellRe.exec(trM[0])) !== null) {
-        while (occupied[rIdx + ':' + cIdx]) {
-          row[cIdx] = { text: '', rowSpan: 1 };
+        while (cIdx <= MAX_GRID_COL && occupied[rIdx + ':' + cIdx]) {
+          row[cIdx] = { text: '', rowSpan: 1, colSpan: 1 };
           cIdx += 1;
         }
+        if (cIdx > MAX_GRID_COL) break;
         var attrs = cm[1] || '';
         var rsM = attrs.match(/rowspan\s*=\s*["']?(\d+)/i);
         var csM = attrs.match(/colspan\s*=\s*["']?(\d+)/i);
-        var rowSpan = rsM ? Math.max(1, parseInt(rsM[1], 10)) : 1;
-        var colSpan = csM ? Math.max(1, parseInt(csM[1], 10)) : 1;
+        var rowSpan = rsM ? Math.min(MAX_ROW_SPAN, Math.max(1, parseInt(rsM[1], 10) || 1)) : 1;
+        var colSpan = csM ? Math.min(MAX_COL_SPAN, Math.max(1, parseInt(csM[1], 10) || 1)) : 1;
         var plain = unescapeXml(
           cm[2]
             .replace(/<br\s*\/?>/gi, '\n')
@@ -925,8 +1018,8 @@
             .replace(/<[^>]+>/g, '')
         ).replace(/\n{2,}/g, '\n').trim();
         row[cIdx] = { text: plain, rowSpan: rowSpan, colSpan: colSpan };
-        for (var dr = 0; dr < rowSpan; dr++) {
-          for (var dc = 0; dc < colSpan; dc++) {
+        for (var dr = 0; dr < rowSpan && (rIdx + dr) < MAX_GRID_ROWS; dr++) {
+          for (var dc = 0; dc < colSpan && (cIdx + dc) <= MAX_GRID_COL; dc++) {
             if (dr === 0 && dc === 0) continue;
             occupied[(rIdx + dr) + ':' + (cIdx + dc)] = true;
           }
@@ -935,7 +1028,7 @@
       }
       if (row.length > 0) {
         for (var x = 0; x < row.length; x++) {
-          if (!row[x]) row[x] = { text: '', rowSpan: 1 };
+          if (!row[x]) row[x] = { text: '', rowSpan: 1, colSpan: 1 };
         }
         grid.push(row);
         rIdx += 1;
@@ -949,19 +1042,32 @@
     var rowRe = /<Row\b[\s\S]*?<\/Row>/gi;
     var rm;
     while ((rm = rowRe.exec(xml)) !== null) {
+      if (grid.length >= MAX_GRID_ROWS) break;
       var row = [];
       var cellRe = /<Cell\b([^>]*)>([\s\S]*?)<\/Cell>/gi;
       var cm;
       var colIdx = 0;
       while ((cm = cellRe.exec(rm[0])) !== null) {
         var idxM = cm[1].match(/Index="(\d+)"/i);
-        if (idxM) colIdx = parseInt(idxM[1], 10) - 1;
+        if (idxM) {
+          var parsedCol = parseInt(idxM[1], 10) - 1;
+          if (!isNaN(parsedCol) && parsedCol >= 0) {
+            if (parsedCol > MAX_GRID_COL) continue;
+            colIdx = parsedCol;
+          }
+        }
+        if (colIdx > MAX_GRID_COL) break;
         var mergeDownM = cm[1].match(/MergeDown="(\d+)"/i);
-        var rSpan = mergeDownM ? parseInt(mergeDownM[1], 10) + 1 : 1;
+        var rSpan = mergeDownM ? Math.min(MAX_ROW_SPAN, Math.max(1, (parseInt(mergeDownM[1], 10) || 0) + 1)) : 1;
+        var mergeAcrossM = cm[1].match(/MergeAcross="(\d+)"/i);
+        var cSpan = mergeAcrossM ? Math.min(MAX_COL_SPAN, Math.max(1, (parseInt(mergeAcrossM[1], 10) || 0) + 1)) : 1;
         var dataM = cm[2].match(/<Data\b[^>]*>([\s\S]*?)<\/Data>/i);
-        while (row.length < colIdx) row.push({ text: '', rowSpan: 1 });
-        row[colIdx] = { text: dataM ? unescapeXml(dataM[1]).trim() : '', rowSpan: rSpan };
-        colIdx += 1;
+        while (row.length < colIdx) row.push({ text: '', rowSpan: 1, colSpan: 1 });
+        row[colIdx] = { text: dataM ? unescapeXml(dataM[1]).trim() : '', rowSpan: rSpan, colSpan: cSpan };
+        for (var pad = 1; pad < cSpan && (colIdx + pad) <= MAX_GRID_COL; pad++) {
+          row[colIdx + pad] = { text: '', rowSpan: 1, colSpan: 1 };
+        }
+        colIdx += cSpan;
       }
       if (row.some(function (c) { return c.text; })) grid.push(row);
     }
@@ -1204,7 +1310,7 @@
     return false;
   }
 
-  function decodePdfBytes(bytes, fontInfo, globalCmap, isHex, pdfHasUcs2Font) {
+  function decodePdfBytes(bytes, fontInfo, globalCmap, isHex, pdfHasUcs2Font, hasGlobalCmap) {
     if (!bytes || bytes.length === 0) return '';
     // 1. 显式 UTF-16BE BOM (\xFE\xFF)
     if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
@@ -1219,8 +1325,11 @@
       var mapped = decodeBytesWithCMap(bytes, fontInfo.cmap);
       if (mapped !== null) return mapped;
     }
-    // 4. 全局 CMap（用于十六进制字形流或未匹配到字体名的流）
-    if (globalCmap && Object.keys(globalCmap).length > 0 && (isHex || !fontInfo)) {
+    // 4. 全局 CMap（用于十六进制字形流或未匹配到字体名的流；使用外部预计算的 hasGlobalCmap 避免每片段 Object.keys 扫描）
+    var canUseGlobal = hasGlobalCmap !== undefined
+      ? Boolean(hasGlobalCmap)
+      : Boolean(globalCmap && Object.keys(globalCmap).length > 0);
+    if (canUseGlobal && globalCmap && (isHex || !fontInfo)) {
       var gMapped = decodeBytesWithCMap(bytes, globalCmap);
       if (gMapped !== null) return gMapped;
     }
@@ -1324,20 +1433,23 @@
         pos = realEndObj !== -1 ? realEndObj + 6 : endStreamIdx + 9;
 
         objRec.dict = dictStr;
-        var isFlate = /\/FlateDecode\b/.test(dictStr);
-        var slice = bytes.subarray(dataStart, dataEnd);
-        (function (rec, sl, flate) {
-          if (flate && sl.length > 2) {
-            streamTasks.push(
-              inflateBytes(sl, 'deflate')
-                .catch(function () { return inflateBytes(sl, 'deflate-raw'); })
-                .then(function (out) { rec.textStream = bytesToLatin1(out); })
-                .catch(function () { rec.textStream = ''; })
-            );
-          } else {
-            rec.textStream = bytesToLatin1(sl);
-          }
-        })(objRec, slice, isFlate);
+        // 跳过内嵌二进制字体与图片流，避免解压及 Latin1 转换引发峰值内存暴涨（保留 Form XObject 与 BT 回退流）
+        if (!PDF_BINARY_STREAM_RE.test(dictStr)) {
+          var isFlate = /\/FlateDecode\b/.test(dictStr);
+          var slice = bytes.subarray(dataStart, dataEnd);
+          (function (rec, sl, flate) {
+            if (flate && sl.length > 2) {
+              streamTasks.push(
+                inflateBytes(sl, 'deflate')
+                  .catch(function () { return inflateBytes(sl, 'deflate-raw'); })
+                  .then(function (out) { rec.textStream = bytesToLatin1(out); })
+                  .catch(function () { rec.textStream = ''; })
+              );
+            } else if (sl.length <= MAX_INFLATE_BYTES) {
+              rec.textStream = bytesToLatin1(sl);
+            }
+          })(objRec, slice, isFlate);
+        }
       } else {
         objRec.dict = rawStr.slice(bodyStart, endObjIdx).trim();
         pos = endObjIdx + 6;
@@ -1382,7 +1494,32 @@
     });
   }
 
-  function resolvePdfFontTable(objects, resDictStr, globalCmap) {
+  function getParsedCMapForObj(objects, objNum, cmapCache) {
+    var key = String(objNum);
+    if (cmapCache && Object.prototype.hasOwnProperty.call(cmapCache, key)) {
+      return cmapCache[key];
+    }
+    var obj = objects[objNum];
+    var map = Object.create(null);
+    var hasCmap = false;
+    if (obj && obj.textStream) {
+      parseToUnicodeCMap(obj.textStream, map);
+      hasCmap = Object.keys(map).length > 0;
+    }
+    var entry = { cmap: map, hasCmap: hasCmap };
+    if (cmapCache) cmapCache[key] = entry;
+    return entry;
+  }
+
+  function mergeCMapInto(srcMap, targetMap) {
+    if (!srcMap || !targetMap) return;
+    var keys = Object.keys(srcMap);
+    for (var i = 0; i < keys.length; i++) {
+      targetMap[keys[i]] = srcMap[keys[i]];
+    }
+  }
+
+  function resolvePdfFontTable(objects, resDictStr, globalCmap, cmapCache) {
     var fontTable = Object.create(null);
     if (!resDictStr) return fontTable;
     var fontPos = resDictStr.indexOf('/Font');
@@ -1399,6 +1536,7 @@
     }
     if (!fontDictStr) return fontTable;
 
+    var localCmapCache = cmapCache || Object.create(null);
     var entryRe = /\/([^\s\/\]><()]+)\s+(\d+)\s+\d+\s+R\b/g;
     var em;
     while ((em = entryRe.exec(fontDictStr)) !== null) {
@@ -1410,9 +1548,14 @@
       var hasCmap = false;
       var tuM = fDict.match(/\/ToUnicode\s+(\d+)\s+\d+\s+R\b/);
       if (tuM && objects[tuM[1]] && objects[tuM[1]].textStream) {
-        parseToUnicodeCMap(objects[tuM[1]].textStream, fCmap);
-        parseToUnicodeCMap(objects[tuM[1]].textStream, globalCmap);
-        hasCmap = Object.keys(fCmap).length > 0;
+        var tuObjNum = tuM[1];
+        var wasCached = Object.prototype.hasOwnProperty.call(localCmapCache, String(tuObjNum));
+        var cached = getParsedCMapForObj(objects, tuObjNum, localCmapCache);
+        fCmap = cached.cmap;
+        hasCmap = cached.hasCmap;
+        if (!wasCached && hasCmap && globalCmap) {
+          mergeCMapInto(fCmap, globalCmap);
+        }
       }
       fontTable[fName] = {
         encoding: isPdfUcs2FontDict(fDict) ? 'utf16be' : 'auto',
@@ -1444,7 +1587,7 @@
     return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), parseFloat(m[4])];
   }
 
-  function collectPdfPages(objects, globalCmap) {
+  function collectPdfPages(objects, globalCmap, cmapCache) {
     var pageNodes = [];
     var visited = Object.create(null);
 
@@ -1540,7 +1683,7 @@
       pages.push({
         pageIndex: p,
         content: streamParts.join('\n'),
-        fonts: resolvePdfFontTable(objects, pn.resDict, globalCmap),
+        fonts: resolvePdfFontTable(objects, pn.resDict, globalCmap, cmapCache),
         mediaBox: pn.mediaBox,
         rotate: pn.rotate
       });
@@ -1578,11 +1721,14 @@
     return { x: px, y: py };
   }
 
-  function extractPdfPageLayout(pageInfo, globalCmap, pdfHasUcs2Font) {
+  function extractPdfPageLayout(pageInfo, globalCmap, pdfHasUcs2Font, hasGlobalCmap) {
     var content = pageInfo.content || '';
     var fonts = pageInfo.fonts || Object.create(null);
     var mediaBox = pageInfo.mediaBox || [0, 0, 595, 842];
     var rotate = pageInfo.rotate || 0;
+    var resolvedHasGlobalCmap = hasGlobalCmap !== undefined
+      ? Boolean(hasGlobalCmap)
+      : Boolean(globalCmap && Object.keys(globalCmap).length > 0);
 
     var items = [];
     var rects = [];
@@ -1700,7 +1846,7 @@
         var strOp = operands[operands.length - 1];
         if (strOp && (strOp.type === 'str' || strOp.type === 'hex')) {
           var fInfo = fontName ? fonts[fontName] : null;
-          emitText(decodePdfBytes(strOp.bytes, fInfo, globalCmap, strOp.type === 'hex', pdfHasUcs2Font));
+          emitText(decodePdfBytes(strOp.bytes, fInfo, globalCmap, strOp.type === 'hex', pdfHasUcs2Font, resolvedHasGlobalCmap));
         }
       } else if (inText && op === 'TJ' && operands.length >= 1) {
         var arrOp = operands[operands.length - 1];
@@ -1710,7 +1856,7 @@
           for (var ai = 0; ai < arrOp.items.length; ai++) {
             var it = arrOp.items[ai];
             if (it.type === 'str' || it.type === 'hex') {
-              joined += decodePdfBytes(it.bytes, fInfo2, globalCmap, it.type === 'hex', pdfHasUcs2Font);
+              joined += decodePdfBytes(it.bytes, fInfo2, globalCmap, it.type === 'hex', pdfHasUcs2Font, resolvedHasGlobalCmap);
             } else if (it.type === 'num') {
               var spaceThresh = (fInfo2 && fInfo2.encoding === 'utf16be') ? -600 : -240;
               if (it.val <= spaceThresh && joined && !/\s$/.test(joined)) {
@@ -2545,75 +2691,96 @@
 
     return parsePdfObjectsAsync(bytes, rawStr).then(function (objects) {
       var globalCmap = Object.create(null);
+      var cmapCache = Object.create(null);
       var objKeys = Object.keys(objects);
       for (var i = 0; i < objKeys.length; i++) {
-        var o = objects[objKeys[i]];
-        if (o && o.textStream) {
-          parseToUnicodeCMap(o.textStream, globalCmap);
+        var oKey = objKeys[i];
+        var o = objects[oKey];
+        if (o && o.textStream && (o.textStream.indexOf('beginbfchar') !== -1 || o.textStream.indexOf('beginbfrange') !== -1)) {
+          var cached = getParsedCMapForObj(objects, oKey, cmapCache);
+          if (cached.hasCmap) {
+            mergeCMapInto(cached.cmap, globalCmap);
+          }
         }
       }
 
-      var pages = collectPdfPages(objects, globalCmap);
+      var pages = collectPdfPages(objects, globalCmap, cmapCache);
+      var hasGlobalCmap = globalCmap && Object.keys(globalCmap).length > 0;
       var pageLayouts = [];
-      for (var p = 0; p < pages.length; p++) {
-        if (!pages[p].content) continue;
-        pageLayouts.push(extractPdfPageLayout(pages[p], globalCmap, pdfHasUcs2Font));
+
+      function processPageAt(pageIdx) {
+        if (pageIdx >= pages.length) {
+          return Promise.resolve();
+        }
+        if (pages[pageIdx].content) {
+          pageLayouts.push(extractPdfPageLayout(pages[pageIdx], globalCmap, pdfHasUcs2Font, hasGlobalCmap));
+        }
+        if (pageIdx + 1 < pages.length) {
+          return yieldToMainThread().then(function () {
+            return processPageAt(pageIdx + 1);
+          });
+        }
+        return Promise.resolve();
       }
 
-      // 兜底：若极简 PDF 未规范声明 /Page 树，扫描全部含 BT 的对象流
-      if (pageLayouts.length === 0) {
-        var fallbackIdx = 0;
-        for (var k = 0; k < objKeys.length; k++) {
-          var fo = objects[objKeys[k]];
-          if (fo && fo.textStream && fo.textStream.indexOf('BT') !== -1) {
+      return processPageAt(0).then(function () {
+        // 兜底：若极简 PDF 未规范声明 /Page 树，扫描全部含 BT 的对象流
+        if (pageLayouts.length === 0) {
+          var fallbackIdx = 0;
+          for (var k = 0; k < objKeys.length; k++) {
+            var fo = objects[objKeys[k]];
+            if (fo && fo.textStream && fo.textStream.indexOf('BT') !== -1) {
+              pageLayouts.push(
+                extractPdfPageLayout(
+                  { pageIndex: fallbackIdx++, content: fo.textStream, fonts: Object.create(null), mediaBox: [0, 0, 595, 842], rotate: 0 },
+                  globalCmap,
+                  pdfHasUcs2Font,
+                  hasGlobalCmap
+                )
+              );
+            }
+          }
+          if (pageLayouts.length === 0 && rawStr.indexOf('BT') !== -1) {
             pageLayouts.push(
               extractPdfPageLayout(
-                { pageIndex: fallbackIdx++, content: fo.textStream, fonts: Object.create(null), mediaBox: [0, 0, 595, 842], rotate: 0 },
+                { pageIndex: 0, content: rawStr, fonts: Object.create(null), mediaBox: [0, 0, 595, 842], rotate: 0 },
                 globalCmap,
-                pdfHasUcs2Font
+                pdfHasUcs2Font,
+                hasGlobalCmap
               )
             );
           }
         }
-        if (pageLayouts.length === 0 && rawStr.indexOf('BT') !== -1) {
-          pageLayouts.push(
-            extractPdfPageLayout(
-              { pageIndex: 0, content: rawStr, fonts: Object.create(null), mediaBox: [0, 0, 595, 842], rotate: 0 },
-              globalCmap,
-              pdfHasUcs2Font
-            )
-          );
+
+        var joinedText = buildCleanPdfRawText(pageLayouts);
+        var extractedPdf = extractCoursesFromPdfPages(pageLayouts);
+        var courses = (extractedPdf && extractedPdf.courses) || [];
+        var pdfClockMap = extractedPdf ? extractedPdf.periodClockMap : null;
+        if (courses.length === 0 && joinedText) {
+          courses = parseTextToCourses(joinedText);
         }
-      }
 
-      var joinedText = buildCleanPdfRawText(pageLayouts);
-      var extractedPdf = extractCoursesFromPdfPages(pageLayouts);
-      var courses = (extractedPdf && extractedPdf.courses) || [];
-      var pdfClockMap = extractedPdf ? extractedPdf.periodClockMap : null;
-      if (courses.length === 0 && joinedText) {
-        courses = parseTextToCourses(joinedText);
-      }
-
-      if (courses.length === 0) {
-        var hintMsg = joinedText
-          ? '已提取 PDF 文字但未匹配到标准课表格式，可将文字粘贴至「文本识别」手动微调后导入。'
-          : '未从该 PDF 检测到可复制文字（可能为扫描图片版或特殊字体编码）。建议复制课表文字到「文本识别」，或另存为 Word/Excel 后导入。';
+        if (courses.length === 0) {
+          var hintMsg = joinedText
+            ? '已提取 PDF 文字但未匹配到标准课表格式，可将文字粘贴至「文本识别」手动微调后导入。'
+            : '未从该 PDF 检测到可复制文字（可能为扫描图片版或特殊字体编码）。建议复制课表文字到「文本识别」，或另存为 Word/Excel 后导入。';
+          return {
+            format: 'PDF (.pdf)',
+            courses: [],
+            periodsInfo: null,
+            rawText: joinedText,
+            warning: hintMsg
+          };
+        }
+        var finalizedPdf = finalizeParsedCourses(courses);
         return {
           format: 'PDF (.pdf)',
-          courses: [],
-          periodsInfo: null,
-          rawText: joinedText,
-          warning: hintMsg
+          courses: finalizedPdf,
+          periodsInfo: resolveImportedPeriods(pdfClockMap, finalizedPdf),
+          termHint: detectAcademicTermHint(joinedText, ''),
+          rawText: joinedText
         };
-      }
-      var finalizedPdf = finalizeParsedCourses(courses);
-      return {
-        format: 'PDF (.pdf)',
-        courses: finalizedPdf,
-        periodsInfo: resolveImportedPeriods(pdfClockMap, finalizedPdf),
-        termHint: detectAcademicTermHint(joinedText, ''),
-        rawText: joinedText
-      };
+      });
     });
   }
 
@@ -2751,12 +2918,11 @@
       .trim();
 
     var globalWt = detectWeekTypeTag(cleaned);
-    var itemPattern = '(?:第\\s*)?\\d{1,2}(?:\\s*[-~–—到至]\\s*\\d{1,2})?(?:\\s*周)?(?:\\s*[\\(（\\[]?[单双]周?[\\)）\\]]?)?';
-    var blockRe = new RegExp(itemPattern + '(?:\\s*[,，、;；]\\s*' + itemPattern + ')*', 'g');
+    WEEK_BLOCK_RE.lastIndex = 0;
 
     var matchedBlocks = [];
     var bm;
-    while ((bm = blockRe.exec(cleaned)) !== null) {
+    while ((bm = WEEK_BLOCK_RE.exec(cleaned)) !== null) {
       var blk = bm[0].trim();
       if (!blk) continue;
       var hasWeekChar = /周/.test(blk);
@@ -3424,9 +3590,12 @@
     return out;
   }
 
-  // 统一文件导入入口（自动按扩展名分发 Word / Excel / CSV / PDF / TXT）
+  // 统一文件导入入口（自动按扩展名分发 Word / Excel / CSV / PDF / TXT，含 25MB 体积安全上限）
   function parseFile(file) {
     if (!file) return Promise.reject(new Error('请先选择需要导入的课表文件'));
+    if (typeof file.size === 'number' && file.size > MAX_IMPORT_FILE_BYTES) {
+      return Promise.reject(new Error('文件体积超过 25MB 安全上限，请压缩文件、导出单学期课表或改用 CSV/口令导入'));
+    }
     var name = String(file.name || '').toLowerCase();
 
     function readBuf() {
@@ -3440,6 +3609,9 @@
     }
 
     return readBuf().then(function (buf) {
+      if (buf && buf.byteLength > MAX_IMPORT_FILE_BYTES) {
+        throw new Error('文件体积超过 25MB 安全上限，请压缩文件、导出单学期课表或改用 CSV/口令导入');
+      }
       var parsePromise;
       if (/\.docx$/.test(name)) parsePromise = parseDocx(buf);
       else if (/\.xlsx$/.test(name)) parsePromise = parseXlsx(buf);
