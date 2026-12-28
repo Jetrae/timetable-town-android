@@ -9,7 +9,7 @@
     "android:install": "pwsh -NoProfile -Command \"adb install -r android/app/build/outputs/apk/debug/app-debug.apk\"",
     "android:install-release": "pwsh -NoProfile -Command \"adb install -r android/app/build/outputs/apk/release/app-release.apk\""
   },
-  "version": "2.2.2",
+  "version": "2.2.3",
   "private": true,
   "dependencies": {
     "@capacitor/android": "^9.2.0",

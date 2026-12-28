@@ -4,6 +4,10 @@
 
 > 记录课表小镇（Timetable Town）Android 独立版自 `v2.0.0` 起的完整演进历史。
 
+## [v2.2.3] - 2026-12-28
+### Fixed
+- **周视图「本周」与「非本周」文字高度不一致与网格跳动 (`src/css/style.css`)**：为 `.week-nav-subrow` 增加 `min-height: 28px`，将 `.btn-week-back-inline` 锁定为精确 `height: 28px; padding: 0 10px; line-height: 1`，并为 `.week-nav-title-row` 防御性补充 `min-height: 26px`，彻底消除「回本周 / 回XX学期」按钮显隐导致第二行高度在 `28px` 与 `24px` 间塌缩所引发的日期/统计文字上移与下方课表网格 `4px` 上下跳动。
+
 ## [v2.2.2] - 2026-12-24
 ### Changed
 - **数据层只读缓存、单趟成长统计与批量写入 (`src/js/store.js`、`src/js/growth.js`、`src/js/walker.js`、`src/js/campus.js`)**：新增单调版本号 `getStateVersion()`、只读缓存 `getStateRef()`、轻量化 `getTermMeta()`/`getActiveTermMeta()`/`getAdjacentTermMeta()`、可重入 `batch(fn)`、批量通知标记 `markHomeworksNotifiedBatch()` 及 `getNextHomeworkAlertMs()`，缓存 `semester.startDate` 消除频繁日期字符串解析；重构 `getAllBuildingGrowth` 为单趟计算并按 `(stateVersion, dateKey, passedSlotKey)` 记忆化，`getBadges` 改为直算去重并移除内层重复成长计算；优化 `walker.getStatus` 未来课次推算与早停；自习结算与装饰购买/回收改为 `batch` 单次落盘，食堂转盘改为离屏圆盘缓存逐帧旋转。
