@@ -468,6 +468,8 @@
       periodsSig: periodsSig,
       canEditPeriods: canEditPeriods,
       cleanupSlide: null,
+      cardRefs: [],
+      needsFit: false,
       ctx: {
         viewingWeek: 1,
         totalWeeks: 20,
@@ -826,6 +828,237 @@
     return shell;
   }
 
+  // 动态自适应周视图课程卡的课程名与教室行数上限：
+  // 剩余空间足够时全量展示，仅在真实超出卡片净高时按整行精准折叠（零半行截断、绝不挤出时间/单双周标签）
+  var sharedMeasureRange = null;
+
+  function measureTextLineBottoms(el, fallbackLineH) {
+    var rect = el.getBoundingClientRect();
+    var totalH = rect.height;
+    if (totalH <= 0) return [];
+
+    if (el.firstChild && typeof document.createRange === 'function') {
+      if (!sharedMeasureRange) sharedMeasureRange = document.createRange();
+      sharedMeasureRange.selectNodeContents(el);
+      var rects = sharedMeasureRange.getClientRects();
+      if (rects && rects.length > 0) {
+        var baseTop = rect.top;
+        var lineTops = [];
+        var lineBottoms = [];
+        var sameLineTol = Math.max(2.5, (fallbackLineH || 12) * 0.45);
+        for (var i = 0; i < rects.length; i++) {
+          var r = rects[i];
+          if (r.height <= 0 || r.width <= 0) continue;
+          var lastIdx = lineTops.length - 1;
+          if (lastIdx < 0 || Math.abs(r.top - lineTops[lastIdx]) > sameLineTol) {
+            lineTops.push(r.top);
+            lineBottoms.push(r.bottom);
+          } else {
+            if (r.top < lineTops[lastIdx]) lineTops[lastIdx] = r.top;
+            if (r.bottom > lineBottoms[lastIdx]) lineBottoms[lastIdx] = r.bottom;
+          }
+        }
+        var lineCount = lineTops.length;
+        if (lineCount > 0) {
+          var avgLineH = totalH / lineCount;
+          var out = [];
+          for (var j = 0; j < lineCount - 1; j++) {
+            var boundary = ((lineBottoms[j] + lineTops[j + 1]) * 0.5) - baseTop;
+            out.push(Math.max(0, boundary, (j + 1) * avgLineH));
+          }
+          out.push(totalH);
+          return out;
+        }
+      }
+    }
+
+    var lh = fallbackLineH > 0 ? fallbackLineH : 12;
+    var count = Math.max(1, Math.round(totalH / lh));
+    var step = totalH / count;
+    var fallback = [];
+    for (var k = 1; k <= count; k++) {
+      fallback.push(k * step);
+    }
+    return fallback;
+  }
+
+  function maxFitLines(heights, budget) {
+    var fit = 0;
+    for (var i = 0; i < heights.length; i++) {
+      if (heights[i] <= budget + 0.15) {
+        fit = i + 1;
+      } else {
+        break;
+      }
+    }
+    return fit;
+  }
+
+  function computeBlockClamp(availH, nameHeights, locHeights, span) {
+    var natNameLines = nameHeights ? nameHeights.length : 0;
+    var natNameH = natNameLines > 0 ? nameHeights[natNameLines - 1] : 0;
+
+    if (!locHeights || locHeights.length === 0) {
+      if (natNameLines === 0 || natNameH <= availH + 0.15) {
+        return { nameClamp: 0, locClamp: 0 };
+      }
+      var fitOnlyName = Math.max(1, maxFitLines(nameHeights, availH));
+      return {
+        nameClamp: fitOnlyName < natNameLines ? fitOnlyName : 0,
+        locClamp: 0
+      };
+    }
+
+    var natLocLines = locHeights.length;
+    var natLocH = locHeights[natLocLines - 1];
+
+    if (natNameLines === 0) {
+      if (natLocH <= availH + 0.15) {
+        return { nameClamp: 0, locClamp: 0 };
+      }
+      var fitOnlyLoc = Math.max(1, maxFitLines(locHeights, availH));
+      return {
+        nameClamp: 0,
+        locClamp: fitOnlyLoc < natLocLines ? fitOnlyLoc : 0
+      };
+    }
+
+    if (natNameH + natLocH <= availH + 0.15) {
+      return { nameClamp: 0, locClamp: 0 };
+    }
+
+    var baseNameCap = span <= 1 ? 1 : (span === 2 ? 3 : 4);
+    var nameLines = Math.min(natNameLines, baseNameCap);
+    var minLocH = locHeights[0];
+
+    while (nameLines > 1 && nameHeights[nameLines - 1] + minLocH > availH + 0.15) {
+      nameLines -= 1;
+    }
+
+    var usedNameH = nameHeights[nameLines - 1];
+    var remForLoc = Math.max(0, availH - usedNameH);
+    var locLines = Math.max(1, Math.min(natLocLines, maxFitLines(locHeights, remForLoc)));
+
+    if (nameLines < natNameLines) {
+      var usedLocH = locHeights[locLines - 1];
+      var remForName = Math.max(0, availH - usedLocH);
+      var expandedName = Math.min(natNameLines, maxFitLines(nameHeights, remForName));
+      if (expandedName > nameLines) {
+        nameLines = expandedName;
+      }
+    }
+
+    return {
+      nameClamp: nameLines < natNameLines ? nameLines : 0,
+      locClamp: locLines < natLocLines ? locLines : 0
+    };
+  }
+
+  function fitWeekCourseBlocks(shell, resetExisting) {
+    if (!shell || !shell.cardRefs || shell.cardRefs.length === 0) {
+      if (shell) shell.needsFit = false;
+      return;
+    }
+    var refs = shell.cardRefs;
+    if (!shell.grid || shell.grid.clientWidth <= 0) {
+      shell.needsFit = true;
+      return;
+    }
+
+    if (resetExisting) {
+      for (var r = 0; r < refs.length; r++) {
+        var refReset = refs[r];
+        if (refReset.nameEl.classList.contains('is-clamped')) {
+          refReset.nameEl.classList.remove('is-clamped');
+          refReset.nameEl.style.removeProperty('--tt-clamp');
+        }
+        if (refReset.locEl && refReset.locEl.classList.contains('is-clamped')) {
+          refReset.locEl.classList.remove('is-clamped');
+          refReset.locEl.style.removeProperty('--tt-clamp');
+        }
+      }
+    }
+
+    // 单趟纯读：按卡片变体缓存 computedStyle，零读写交错回流
+    var variantMetrics = Object.create(null);
+    var writes = [];
+
+    for (var i = 0; i < refs.length; i++) {
+      var ref = refs[i];
+      var card = ref.card;
+      var cardRect = card.getBoundingClientRect();
+      if (cardRect.height <= 0) {
+        shell.needsFit = true;
+        return;
+      }
+
+      var vKey = (ref.isSingle ? 's' : 'm') + (ref.isNarrow ? 'n' : 'w');
+      var vm = variantMetrics[vKey];
+      if (!vm) {
+        var cardCs = window.getComputedStyle(card);
+        var nameCs = window.getComputedStyle(ref.nameEl);
+        vm = {
+          chromeV: (parseFloat(cardCs.borderTopWidth) || 0) +
+            (parseFloat(cardCs.borderBottomWidth) || 0) +
+            (parseFloat(cardCs.paddingTop) || 0) +
+            (parseFloat(cardCs.paddingBottom) || 0),
+          gap: parseFloat(cardCs.rowGap) || parseFloat(cardCs.gap) || 0,
+          nameLH: parseFloat(nameCs.lineHeight) || (parseFloat(nameCs.fontSize) * 1.2) || 13,
+          locLH: 0
+        };
+        variantMetrics[vKey] = vm;
+      }
+      if (ref.locEl && !vm.locLH) {
+        var locCs = window.getComputedStyle(ref.locEl);
+        vm.locLH = parseFloat(locCs.lineHeight) || (parseFloat(locCs.fontSize) * 1.2) || 12;
+      }
+
+      var itemCount = 1 + (ref.locEl ? 1 : 0) + (ref.timeEl ? 1 : 0) + (ref.weekTagEl ? 1 : 0);
+      var timeH = ref.timeEl ? ref.timeEl.getBoundingClientRect().height : 0;
+      var tagH = ref.weekTagEl ? ref.weekTagEl.getBoundingClientRect().height : 0;
+      var availH = cardRect.height - vm.chromeV - timeH - tagH - (itemCount - 1) * vm.gap;
+      if (availH <= 0) continue;
+
+      var nameH = ref.nameEl.getBoundingClientRect().height;
+      var locH = ref.locEl ? ref.locEl.getBoundingClientRect().height : 0;
+
+      // 快速路径：课程名 + 教室全部自然放得下，零 Range 测量、零 DOM 写入
+      if (nameH + locH <= availH + 0.15) continue;
+
+      var nameHeights = measureTextLineBottoms(ref.nameEl, vm.nameLH);
+      var locHeights = ref.locEl ? measureTextLineBottoms(ref.locEl, vm.locLH) : null;
+      var plan = computeBlockClamp(availH, nameHeights, locHeights, ref.span);
+      if (plan.nameClamp > 0 || plan.locClamp > 0) {
+        writes.push({
+          nameEl: ref.nameEl,
+          locEl: ref.locEl,
+          nameClamp: plan.nameClamp,
+          locClamp: plan.locClamp
+        });
+      }
+    }
+
+    // 单趟纯写：仅对真正溢出的卡片设置精确行数折叠
+    for (var w = 0; w < writes.length; w++) {
+      var wr = writes[w];
+      if (wr.nameClamp > 0) {
+        wr.nameEl.style.setProperty('--tt-clamp', String(wr.nameClamp));
+        wr.nameEl.classList.add('is-clamped');
+      }
+      if (wr.locClamp > 0 && wr.locEl) {
+        wr.locEl.style.setProperty('--tt-clamp', String(wr.locClamp));
+        wr.locEl.classList.add('is-clamped');
+      }
+    }
+
+    shell.needsFit = false;
+  }
+
+  function refitWeekLayout(container) {
+    if (!container || !container._ttWeekShell) return;
+    fitWeekCourseBlocks(container._ttWeekShell, true);
+  }
+
   // 渲染周视图（支持第几周显示、单双周筛选、左右滑动/按钮平滑翻周动画、持久化骨架复用）
   function renderWeekView(container, state, handlers, prevWeekSnapshot, reusableShell) {
     var now = (handlers && handlers.now) || new Date();
@@ -962,6 +1195,7 @@
       }
     }
 
+    var cardRefs = [];
     for (var day = 1; day <= 7; day++) {
       var isTodayDayCol = isCurrentWeek && day === todayDay;
       shell.dayCols[day - 1].classList.toggle('is-today', isTodayDayCol);
@@ -984,17 +1218,19 @@
         var span = c.endPeriod - c.startPeriod + 1;
         var topPx = (c.startPeriod - 1) * ROW_HEIGHT + 3;
         var heightPx = span * ROW_HEIGHT - 6;
+        var isSingle = span === 1;
+        var isNarrow = item.totalLanes > 1;
 
         var cardBtn = document.createElement('button');
         cardBtn.type = 'button';
-        cardBtn.className = 'course-block' + (span === 1 ? ' is-single' : '');
+        cardBtn.className = 'course-block' + (isSingle ? ' is-single' : '');
         cardBtn.setAttribute('data-course-id', cid);
         cardBtn.style.top = topPx + 'px';
         cardBtn.style.height = heightPx + 'px';
         cardBtn.style.backgroundColor = c.color;
         cardBtn.style.color = getContrastTextColor(c.color);
 
-        if (item.totalLanes > 1) {
+        if (isNarrow) {
           var widthPct = 100 / item.totalLanes;
           cardBtn.style.left = 'calc(' + (item.lane * widthPct) + '% + 2px)';
           cardBtn.style.width = 'calc(' + widthPct + '% - 4px)';
@@ -1006,32 +1242,48 @@
         nameEl.textContent = c.name;
         cardBtn.appendChild(nameEl);
 
+        var locEl = null;
         if (c.location) {
-          var locEl = document.createElement('span');
+          locEl = document.createElement('span');
           locEl.className = 'course-block-loc';
           locEl.textContent = '@' + c.location;
           cardBtn.appendChild(locEl);
         }
 
+        var customEl = null;
         if (hasDistinctCustomClock(c, periods) && span >= 2) {
-          var customEl = document.createElement('span');
+          customEl = document.createElement('span');
           customEl.className = 'course-block-time';
           customEl.textContent = c.customStart + '–' + c.customEnd;
           cardBtn.appendChild(customEl);
         }
 
+        var weekTag = null;
         if (c.weekType === 'odd' || c.weekType === 'even') {
-          var weekTag = document.createElement('span');
+          weekTag = document.createElement('span');
           weekTag.className = 'course-block-weektag';
           weekTag.textContent = c.weekType === 'odd' ? '单周' : '双周';
           cardBtn.appendChild(weekTag);
         }
 
+        cardRefs.push({
+          card: cardBtn,
+          nameEl: nameEl,
+          locEl: locEl,
+          timeEl: customEl,
+          weekTagEl: weekTag,
+          span: span,
+          isSingle: isSingle,
+          isNarrow: isNarrow
+        });
         frag.appendChild(cardBtn);
       }
 
       courseLayer.appendChild(frag);
     }
+
+    shell.cardRefs = cardRefs;
+    fitWeekCourseBlocks(shell, false);
 
     // 双向滑屏翻周动画（WAAPI 合成线程 60/120Hz）：使用 DOM 变更前预读取的 stageW，帧 0 零强制同步布局
     var stage = shell.stage;
@@ -2974,6 +3226,7 @@
     formatHomeworkDueMeta: formatHomeworkDueMeta,
     createStarStripEl: createStarStripEl,
     render: render,
+    refitWeekLayout: refitWeekLayout,
     refreshTodayDynamic: refreshTodayDynamic,
     initForm: initForm,
     openForm: openForm,

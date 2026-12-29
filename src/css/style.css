@@ -1563,65 +1563,70 @@ button {
 }
 
 .course-block.is-single {
-  padding: 4px 6px;
+  padding: 3px 5px;
   gap: 1px;
 }
 
 .course-block.is-narrow {
   right: auto;
-  padding: 5px 4px;
+  padding: 4px 3px;
   gap: 2px;
 }
 
 .course-block-name {
+  display: block;
+  width: 100%;
   font-size: 13px;
   font-weight: 800;
   line-height: 1.25;
-  max-width: 100%;
   flex-shrink: 0;
+  overflow-wrap: break-word;
   word-break: break-word;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
 .course-block.is-narrow .course-block-name {
-  font-size: 11.5px;
-  line-height: 1.2;
-  -webkit-line-clamp: 2;
+  font-size: 11px;
+  line-height: 1.18;
 }
 
 .course-block.is-single .course-block-name {
   font-size: 12px;
-  -webkit-line-clamp: 1;
+  line-height: 1.15;
 }
 
 .course-block-loc {
+  display: block;
+  width: 100%;
   font-size: 11px;
   font-weight: 600;
   opacity: 0.92;
   line-height: 1.2;
-  max-width: 100%;
   flex-shrink: 0;
+  overflow-wrap: break-word;
   word-break: break-word;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
 .course-block.is-narrow .course-block-loc {
-  display: block;
-  width: 100%;
   font-size: 10px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.15;
 }
 
 .course-block.is-single .course-block-loc {
-  -webkit-line-clamp: 1;
+  line-height: 1.15;
+}
+
+.course-block-name.is-clamped,
+.course-block-loc.is-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--tt-clamp, 2);
+}
+
+.course-block.is-single .course-block-weektag {
+  padding: 0 4px;
+  line-height: 1.2;
 }
 
 .course-block-time {
@@ -3109,8 +3114,19 @@ button {
   .course-block {
     left: 2px;
     right: 2px;
-    padding: 5px 4px 4px;
+    padding: 4px 4px 4px;
+    gap: 2px;
     border-radius: 8px;
+  }
+
+  .course-block.is-single {
+    padding: 2px 4px;
+    gap: 1px;
+  }
+
+  .course-block.is-narrow {
+    padding: 4px 2px;
+    gap: 1px;
   }
 
   .course-block-name {
@@ -3118,13 +3134,39 @@ button {
     line-height: 1.2;
   }
 
+  .course-block.is-single .course-block-name {
+    font-size: 10.5px;
+    line-height: 1.15;
+  }
+
+  .course-block.is-narrow .course-block-name {
+    font-size: 10px;
+    line-height: 1.15;
+  }
+
   .course-block-loc {
     font-size: 10px;
+    line-height: 1.2;
+  }
+
+  .course-block.is-single .course-block-loc {
+    font-size: 9.5px;
+    line-height: 1.15;
+  }
+
+  .course-block.is-narrow .course-block-loc {
+    font-size: 9px;
+    line-height: 1.15;
   }
 
   .course-block-weektag {
     font-size: 9px;
     padding: 1px 4px;
+  }
+
+  .course-block.is-single .course-block-weektag {
+    padding: 0 3px;
+    line-height: 1.18;
   }
 
   /* 手机端弹窗底部抽屉化（确认弹窗除外保持居中） */

@@ -55,6 +55,7 @@
   var dirtyViews = { week: true, today: true, town: true };
   var townPaneMounted = false;
   var townNeedsResizeMeasure = false;
+  var weekNeedsRefit = false;
   var townPendingSnapWalker = false;
   var viewSwitchRafId = null;
   var mainViewDirtyWhileItemsModal = false;
@@ -2566,6 +2567,11 @@
         townPendingSnapWalker = false;
         startTownLoop();
       });
+    } else if (currentView === 'week' && paneWeek && TT.timetable && typeof TT.timetable.refitWeekLayout === 'function') {
+      if (weekNeedsRefit || (paneWeek._ttWeekShell && paneWeek._ttWeekShell.needsFit)) {
+        TT.timetable.refitWeekLayout(paneWeek);
+        weekNeedsRefit = false;
+      }
     } else if (currentView === 'today' && paneToday && TT.timetable && typeof TT.timetable.refreshTodayDynamic === 'function') {
       viewSwitchRafId = window.requestAnimationFrame(function () {
         viewSwitchRafId = null;
@@ -4459,6 +4465,7 @@
     if (currentView === 'week') {
       renderTimetablePane(paneWeek || dom.mainContent, 'week', state, opts);
       dirtyViews.week = false;
+      weekNeedsRefit = false;
     } else if (currentView === 'today') {
       renderTimetablePane(paneToday || dom.mainContent, 'today', state, opts);
       dirtyViews.today = false;
@@ -5487,6 +5494,12 @@
           drawTownFrame(undefined, true);
         } else if (townPaneMounted) {
           townNeedsResizeMeasure = true;
+        }
+        if (currentView === 'week' && paneWeek && TT.timetable && typeof TT.timetable.refitWeekLayout === 'function') {
+          TT.timetable.refitWeekLayout(paneWeek);
+          weekNeedsRefit = false;
+        } else if (paneWeek && paneWeek._ttWeekShell) {
+          weekNeedsRefit = true;
         }
       }, 80);
     });

@@ -4,6 +4,10 @@
 
 > 记录课表小镇（Timetable Town）Android 独立版自 `v2.0.0` 起的完整演进历史。
 
+## [v2.2.4] - 2026-12-29
+### Changed
+- **周视图课程卡片自适应行数与教室完整展示 (`src/js/timetable.js`、`src/css/style.css`、`src/js/app.js`)**：移除 `.course-block-name` 与 `.course-block-loc` 写死的固定 `-webkit-line-clamp`（含重叠分栏窄卡 `.is-narrow` 的单行 `white-space: nowrap` 截断），改用按需 `.is-clamped` + 单趟纯读/纯写动态行盒测量（`fitWeekCourseBlocks` / `measureTextLineBottoms` / `computeBlockClamp`），在剩余空间足够时完整展示教室与课程名，仅在真实超出卡片净高时按整行精准折叠，兼顾底部「单周/双周」与自定义时刻标签不被挤出；同步支持横竖屏 `resize` 与切回周视图时通过 `TT.timetable.refitWeekLayout` 自动重排，并修正手机端 `.is-single`/`.is-narrow` 样式优先级与紧凑间距。
+
 ## [v2.2.3] - 2026-12-28
 ### Fixed
 - **周视图「本周」与「非本周」文字高度不一致与网格跳动 (`src/css/style.css`)**：为 `.week-nav-subrow` 增加 `min-height: 28px`，将 `.btn-week-back-inline` 锁定为精确 `height: 28px; padding: 0 10px; line-height: 1`，并为 `.week-nav-title-row` 防御性补充 `min-height: 26px`，彻底消除「回本周 / 回XX学期」按钮显隐导致第二行高度在 `28px` 与 `24px` 间塌缩所引发的日期/统计文字上移与下方课表网格 `4px` 上下跳动。
